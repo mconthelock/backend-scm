@@ -42,7 +42,8 @@ export class OrdersService {
 
         const qb = this.ordersRepo.ordersRepo
             .createQueryBuilder('ord')
-            .leftJoinAndSelect('ord.details', 'details');
+            .leftJoinAndSelect('ord.details', 'details')
+            .where('ord.ORD_LATEST = :latest', { latest: 1 });
         await applyDynamicFilters(qb, filters, 'ord');
 
         qb.orderBy('ord.ORD_PODATE', 'DESC').skip(skip).take(limit);
@@ -69,7 +70,8 @@ export class OrdersService {
 
         const qb = this.ordersRepo.ordersRepo
             .createQueryBuilder('order')
-            .leftJoinAndSelect('order.details', 'details');
+            .leftJoinAndSelect('order.details', 'details')
+            .where('order.ORD_LATEST = :latest', { latest: 1 });
 
         if (query.search) {
             const kw = `%${query.search.trim()}%`;
@@ -132,14 +134,16 @@ export class OrdersService {
                 // Pending Ack: สถานะ 1 (ISSUED) หรือ 2 (READ)
                 repo
                     .createQueryBuilder('o')
-                    .where('o.ORD_STATUS IN (:...statuses)', {
+                    .where('o.ORD_LATEST = :latest AND o.ORD_STATUS IN (:...statuses)', {
+                        latest: 1,
                         statuses: [1, 2],
                     })
                     .getCount(),
                 // In Production: สถานะ 3 (ACKNOWLEDGED) หรือ 4 (PARTIAL_SHIPPED)
                 repo
                     .createQueryBuilder('o')
-                    .where('o.ORD_STATUS IN (:...statuses)', {
+                    .where('o.ORD_LATEST = :latest AND o.ORD_STATUS IN (:...statuses)', {
+                        latest: 1,
                         statuses: [3, 4],
                     })
                     .getCount(),
@@ -153,7 +157,10 @@ export class OrdersService {
         // Urgent Action: คำสั่งซื้อที่ใกล้ครบกำหนดส่งหรือรอ Acknowledge เกินกำหนด
         const urgentCount = await repo
             .createQueryBuilder('o')
-            .where('o.ORD_STATUS IN (:...statuses)', { statuses: [1, 2] })
+            .where('o.ORD_LATEST = :latest AND o.ORD_STATUS IN (:...statuses)', {
+                latest: 1,
+                statuses: [1, 2],
+            })
             .andWhere('o.ORD_PODATE < :yesterday', {
                 yesterday: new Date(Date.now() - 24 * 60 * 60 * 1000),
             })
@@ -219,6 +226,7 @@ export class OrdersService {
 
         return {
             id: order.ORD_ID,
+            parentOrdId: order.PARENT_ORD_ID,
             poNo: order.ORD_PONO,
             revision: order.ORD_REVISION,
             docRev: order.ORD_DOCREV,
@@ -242,6 +250,17 @@ export class OrdersService {
             isRead: Boolean(order.FIRST_READ_AT),
             firstReadAt: order.FIRST_READ_AT,
             acknowledgedAt: order.ACKNOWLEDGED_AT,
+            approvedAt: order.APPROVED_AT,
+            approvedBy: order.APPROVED_BY,
+            wfFormKey: order.WF_NRUNNO
+                ? {
+                      NFRMNO: order.WF_NFRMNO,
+                      VORGNO: order.WF_VORGNO,
+                      CYEAR: order.WF_CYEAR,
+                      CYEAR2: order.WF_CYEAR2,
+                      NRUNNO: order.WF_NRUNNO,
+                  }
+                : null,
             items,
         };
     }

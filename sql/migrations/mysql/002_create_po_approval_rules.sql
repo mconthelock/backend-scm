@@ -1,0 +1,30 @@
+-- Phase 1.2 (MySQL - Home Test): Create PO_APPROVAL_RULES table & seed baseline rules
+-- Target DB: AMECSCM (MySQL)
+
+CREATE TABLE IF NOT EXISTS `PO_APPROVAL_RULES` (
+    `RULE_ID` INT NOT NULL AUTO_INCREMENT,
+    `ORD_TYPE` INT NOT NULL COMMENT 'PO Type from AS400 CSV / headerOrder logic',
+    `VND_TYPE` INT NULL COMMENT 'NULL = All vendor types, 1 = Domestic, 2 = Overseas',
+    `MIN_AMOUNT` DECIMAL(18, 4) NULL COMMENT 'Optional minimum PO amount threshold',
+    `MAX_AMOUNT` DECIMAL(18, 4) NULL COMMENT 'Optional maximum PO amount threshold',
+    `REQUIRE_APPROVAL` TINYINT NOT NULL DEFAULT 1 COMMENT '0 = Auto-Release to Vendor, 1 = Auto-Create Draft Form on Webform',
+    `PRIORITY` INT NOT NULL DEFAULT 100 COMMENT 'Lower value evaluated first',
+    `DESCRIPTION` VARCHAR(255) COLLATE utf8mb4_unicode_ci NULL,
+    `IS_ACTIVE` TINYINT NOT NULL DEFAULT 1,
+    `UPDATED_AT` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`RULE_ID`),
+    KEY `IDX_PO_RULES_LOOKUP` (`ORD_TYPE`, `IS_ACTIVE`, `PRIORITY`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Seed default test rules (adjust in Office to match SP ORDERS_CREATE_APPROVE)
+INSERT INTO `PO_APPROVAL_RULES` (`ORD_TYPE`, `VND_TYPE`, `MIN_AMOUNT`, `MAX_AMOUNT`, `REQUIRE_APPROVAL`, `PRIORITY`, `DESCRIPTION`, `IS_ACTIVE`)
+SELECT * FROM (
+    SELECT 1 AS ORD_TYPE, NULL AS VND_TYPE, NULL AS MIN_AMOUNT, NULL AS MAX_AMOUNT, 1 AS REQUIRE_APPROVAL, 10 AS PRIORITY, 'Standard PO - Require Webform Approval' AS DESCRIPTION, 1 AS IS_ACTIVE
+    UNION ALL
+    SELECT 2, NULL, NULL, NULL, 1, 20, 'Import/Overseas PO - Require Webform Approval', 1
+    UNION ALL
+    SELECT 8, 1, NULL, NULL, 0, 30, 'AMEC Domestic Auto-Release PO (No Approval)', 1
+    UNION ALL
+    SELECT 9, 2, NULL, NULL, 1, 40, 'AMEC Overseas PO - Require Webform Approval', 1
+) AS seed_data
+WHERE NOT EXISTS (SELECT 1 FROM `PO_APPROVAL_RULES` LIMIT 1);

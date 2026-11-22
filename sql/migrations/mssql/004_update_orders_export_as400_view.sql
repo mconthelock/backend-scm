@@ -1,0 +1,11 @@
+-- Phase 1.4 (SQL Server - Office): Reference script for ORDERS_EXPORT_AS400 View
+-- Target DB: AMECSCM (Microsoft SQL Server)
+--
+-- IMPORTANT:
+-- Before altering ORDERS_EXPORT_AS400 in Office, inspect the current view definition via:
+--   EXEC sp_helptext 'ORDERS_EXPORT_AS400';
+--
+-- Then update the APPV timestamp column in the view to use:
+--   COALESCE(o.APPROVED_AT, legacy_appv_date) AS APPV
+-- and filter only released/latest revisions:
+--   WHERE o.ORD_LATEST = 1 AND o.ORD_REVISION >= 1 AND o.APPROVED_AT IS NOT NULL

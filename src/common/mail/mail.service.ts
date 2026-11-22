@@ -140,4 +140,71 @@ export class MailService {
             ],
         });
     }
+
+    async sendWelcomeUserEmail(params: {
+        to: string;
+        recipientName: string;
+        username: string;
+        vendorCode: string;
+        vendorName: string;
+        setupToken: string;
+        expiresIn?: string;
+    }): Promise<void> {
+        const frontendUrl =
+            this.configService.get<string>('FRONTEND_URL') ||
+            'http://localhost:8080/scm';
+        const setupLink = `${frontendUrl}/auth/reset_credentials?token=${params.setupToken}`;
+        const forgotPasswordLink = `${frontendUrl}/auth/forgot_credentials`;
+        const expiresIn =
+            params.expiresIn ||
+            this.configService.get<string>('WELCOME_PASSWORD_EXPIRES_IN') ||
+            '7d';
+
+        const subject =
+            '[AMEC SCM] ยินดีต้อนรับสู่ระบบคู่ค้า — กรุณาตั้งรหัสผ่านเข้าใช้งานครั้งแรก';
+        const text =
+            `เรียนคุณ ${params.recipientName},\n\n` +
+            `บัญชีผู้ใช้งานระบบ AMEC Supplier Portal สำหรับคู่ค้า ${params.vendorName} (${params.vendorCode}) ของคุณพร้อมใช้งานแล้ว\n` +
+            `Username: ${params.username}\n\n` +
+            `กรุณาคลิกลิงก์ด้านล่างเพื่อตั้งรหัสผ่านครั้งแรก (ลิงก์มีอายุ ${expiresIn}):\n${setupLink}\n\n` +
+            `หากลิงก์หมดอายุ สามารถขอลิงก์ใหม่ได้ด้วยตนเองที่: ${forgotPasswordLink}`;
+
+        let html: string;
+        try {
+            html = await this.renderTemplate('welcome-user.html', {
+                RECIPIENT_NAME: params.recipientName,
+                USERNAME: params.username,
+                VENDOR_CODE: params.vendorCode,
+                VENDOR_NAME: params.vendorName,
+                SETUP_LINK: setupLink,
+                FORGOT_PASSWORD_LINK: forgotPasswordLink,
+                EXPIRES_IN: expiresIn,
+            });
+        } catch (err) {
+            this.logger.warn(
+                `Welcome template render fallback: ${(err as Error).message}`,
+            );
+            html =
+                `<p>เรียนคุณ ${params.recipientName}</p>` +
+                `<p>บัญชีผู้ใช้งานของคุณ (${params.username}) สำหรับคู่ค้า ${params.vendorName} (${params.vendorCode}) ถูกสร้างเรียบร้อยแล้ว</p>` +
+                `<p>ตั้งรหัสผ่านครั้งแรก: <a href="${setupLink}">${setupLink}</a> (หมดอายุใน ${expiresIn})</p>` +
+                `<p>หากลิงก์หมดอายุ สามารถขอลิงก์ใหม่ได้ที่ <a href="${forgotPasswordLink}">${forgotPasswordLink}</a></p>`;
+        }
+
+        const logoPath = join(this.assetsDir, 'mitsubishi-logo.png');
+
+        await this.sendMail({
+            to: params.to,
+            subject,
+            text,
+            html,
+            attachments: [
+                {
+                    filename: 'mitsubishi-logo.png',
+                    path: logoPath,
+                    cid: 'brand-logo',
+                },
+            ],
+        });
+    }
 }

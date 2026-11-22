@@ -125,3 +125,90 @@
 ### 3.5 ลบข้อมูลคู่ค้า (Delete Vendor)
 - **Method**: `DELETE /vendors/:code`
 - **การทำงาน**: ลบข้อมูลคู่ค้า โดย `VENDORS_ADDRESS` จะถูกลบตามแบบ Cascade อัตโนมัติ
+
+---
+
+### 3.6 Sync ข้อมูลคู่ค้าจากระบบ PUR-VMM (Upsert Vendor + Address + SCMUSER)
+- **Method**: `POST /api/v1/vendors/sync`
+- **Authentication**: ใช้ **API Key** สำหรับ Server-to-Server (ไม่ต้องส่ง JWT)
+  - Header: `x-api-key: <INTERNAL_API_KEY>`
+  - ตั้งค่าใน `.env`:
+    - `INTERNAL_API_KEY`: ค่าคีย์ลับสำหรับตรวจสอบสิทธิ์จากระบบภายใน (จำเป็นต้องตั้งค่า)
+    - `WELCOME_PASSWORD_EXPIRES_IN`: อายุของลิงก์ตั้งรหัสผ่านครั้งแรกสำหรับผู้ใช้ใหม่ (Default: `7d`)
+    - `FRONTEND_URL`: URL ฝั่ง Frontend สำหรับสร้างลิงก์ตั้งรหัสผ่านและลิงก์ลืมรหัสผ่าน (Default: `http://localhost:8080/scm`)
+- **Body** (รองรับโครงสร้างฟิลด์จาก `PURVMM_FORM`, `PURNVF_ADDRESS` และ `PURVMM_SCMUSR` โดยตรง):
+  ```json
+  {
+    "REQTYPE": "A",
+    "VENDCODE": "60533",
+    "VENDNAME": "ACME Parts Co., Ltd.",
+    "VND_LONGNAME": "ACME Parts Company Limited",
+    "VENDGROUPTYPE": "Direct",
+    "UPDATED_BY": "08035",
+    "ADDRESSES": [
+      {
+        "ADDRTYPE": "E",
+        "ADDR1": "123 Bangna-Trad Rd.",
+        "ADDR2": "Bangplee",
+        "CITY": "Samut Prakan",
+        "STATE": "Samut Prakan",
+        "COUNTRY": "764",
+        "POSTCODE": "10540"
+      }
+    ],
+    "SCMUSER": [
+      {
+        "USERNAME": "acme_user01",
+        "NAME": "Somchai S.",
+        "EMAIL": "somchai@acme.co.th"
+      }
+    ]
+  }
+  ```
+- **การทำงาน (ภายใต้ Transaction เดียวกันทั้งหมด)**:
+  1. **VENDORS**: ค้นหาตาม `VENDCODE` — หากยังไม่มีจะ Insert ใหม่ หากมีอยู่แล้วจะ Update (ถ้า `REQTYPE` ขึ้นต้นด้วย `D` เช่น `D` / `Delete` และไม่ได้ระบุ `VND_STATUS` มา จะตั้งสถานะเป็น `2` = Inactive อัตโนมัติ)
+  2. **VENDORS_ADDRESS**: หากส่ง `ADDRESSES` มา จะลบที่อยู่เดิมของ `VENDCODE` และบันทึกชุดใหม่ทั้งหมด (`ADDR1` -> `ADDR_LINE1`, `ADDR2` -> `ADDR_LINE2`, `STATE` -> `ADDR_LINE3`, `CITY` -> `ADDR_CITY`, `COUNTRY` -> `ADDR_COUNTRY` แปลงเป็นตัวเลขหรือ `null`, `POSTCODE` -> `ADDR_ZIPCODE`)
+  3. **USERS & USERS_PASSWORD**: หากส่ง `SCMUSER` มา จะ Upsert ตาม `USERNAME` (`USR_LOGIN`)
+     - **ผู้ใช้ใหม่**: สร้าง record ใน `USERS` (ผูก `VENDORS` ด้วยรหัสตัวเลขของ `VENDCODE` หากเป็นตัวเลขล้วน), สุ่มรหัสผ่านที่เดาไม่ได้ด้วย `crypto.randomBytes(32)` แล้ว Hash ลง `USERS_PASSWORD`, ออก `reset_password` Token (อายุตาม `WELCOME_PASSWORD_EXPIRES_IN`, Default `7d`) และส่งอีเมลต้อนรับพร้อมลิงก์ตั้งรหัสผ่านครั้งแรก (`/auth/reset_credentials?token=...`) โดยหากลิงก์หมดอายุ ผู้ใช้สามารถกดขอลิงก์ใหม่ได้เองผ่านหน้า Forgot Password (`POST /api/v1/auth/forgot-password`)
+     - **ผู้ใช้เดิม**: อัปเดต `USR_NAME`, `USR_EMAIL`, `VENDORS`, `USR_LASTUPDATE` โดย **ไม่เขียนทับรหัสผ่านเดิมและไม่ส่งอีเมลต้อนรับซ้ำ**
+- **Response (200 OK)**:
+  ```json
+  {
+    "action": "created",
+    "vendor": {
+      "VND_CODE": "60533",
+      "VND_NAME": "ACME Parts Co., Ltd.",
+      "VND_LONGNAME": "ACME Parts Company Limited",
+      "VND_TYPE": "Direct",
+      "VND_STATUS": 1,
+      "VND_USERUPDATE": "08035",
+      "addresses": [
+        {
+          "ADDR_ID": 1,
+          "VENDOR_ID": "60533",
+          "ADDR_LINE1": "123 Bangna-Trad Rd.",
+          "ADDR_LINE2": "Bangplee",
+          "ADDR_LINE3": "Samut Prakan",
+          "ADDR_CITY": "Samut Prakan",
+          "ADDR_COUNTRY": 764,
+          "ADDR_ZIPCODE": "10540",
+          "ADDR_STATUS": 1
+        }
+      ]
+    },
+    "users": {
+      "created": [
+        {
+          "USR_ID": 101,
+          "USR_LOGIN": "acme_user01",
+          "USR_NAME": "Somchai S.",
+          "USR_EMAIL": "somchai@acme.co.th",
+          "USR_STATUS": 1,
+          "GROUPS": 16,
+          "VENDORS": 60533
+        }
+      ],
+      "updated": []
+    }
+  }
+  ```

@@ -9,6 +9,8 @@
   "scripts": {
     "build": "node scripts/build-mail-templates.js && nest build",
     "build:templates": "node scripts/build-mail-templates.js",
+    "seed:orders": "node scripts/seed-orders.js",
+    "seed:orders:reset": "node scripts/seed-orders.js --reset",
     "deploy": "nest deploy",
     "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
     "start": "nest start",

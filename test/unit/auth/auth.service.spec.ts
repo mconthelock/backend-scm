@@ -15,6 +15,7 @@ import { MailService } from '../../../src/common/mail/mail.service.js';
 import { AccessLogService } from '../../../src/common/access-log/access-log.service.js';
 import { Users } from '../../../src/entities/table/users.entity.js';
 import { UsersPassword } from '../../../src/entities/table/users-password.entity.js';
+import { UsersResetToken } from '../../../src/entities/table/users-reset-token.entity.js';
 
 describe('AuthService', () => {
     let service: AuthService;
@@ -30,6 +31,13 @@ describe('AuthService', () => {
         findOne: vi.fn(),
         create: vi.fn(),
         save: vi.fn(),
+    };
+
+    const mockResetTokensRepository = {
+        findOne: vi.fn().mockResolvedValue(null),
+        create: vi.fn((data) => data),
+        save: vi.fn(async (data) => data),
+        update: vi.fn().mockResolvedValue({ affected: 1 }),
     };
 
     const mockJwtService = {
@@ -89,6 +97,13 @@ describe('AuthService', () => {
                 {
                     provide: getRepositoryToken(UsersPassword, 'dbConnection'),
                     useValue: mockUsersPasswordRepository,
+                },
+                {
+                    provide: getRepositoryToken(
+                        UsersResetToken,
+                        'dbConnection',
+                    ),
+                    useValue: mockResetTokensRepository,
                 },
                 {
                     provide: JwtService,
@@ -441,6 +456,82 @@ describe('AuthService', () => {
             expect(res.username).toBe(sampleUser.USR_LOGIN);
             expect(res.email).toBe(sampleUser.USR_EMAIL);
             expect(res.expiresAt).toBeDefined();
+        });
+
+        it('should return REVOKED if token is marked TKN_USED_AT in database (survives restart)', async () => {
+            (mockJwtService as any).verifyAsync = vi.fn().mockResolvedValue({
+                sub: 1,
+                type: 'reset_password',
+                exp: Math.floor(Date.now() / 1000) + 3600,
+            });
+            mockUsersRepository.findOne.mockResolvedValue({ ...sampleUser });
+            mockResetTokensRepository.findOne.mockResolvedValueOnce({
+                TKN_ID: 10,
+                USR_ID: 1,
+                TKN_USED_AT: new Date('2026-11-22T12:00:00.000Z'),
+            });
+
+            const res = await service.verifyResetToken('used-token-in-db');
+            expect(res.valid).toBe(false);
+            expect(res.reason).toBe('REVOKED');
+        });
+
+        it('should return valid: true if token is unused in database even if USR_RESETDATE was updated by another token', async () => {
+            (mockJwtService as any).verifyAsync = vi.fn().mockResolvedValue({
+                sub: 1,
+                type: 'reset_password',
+                iat: Math.floor(Date.now() / 1000) - 300,
+                exp: Math.floor(Date.now() / 1000) + 3600,
+            });
+            mockUsersRepository.findOne.mockResolvedValue({
+                ...sampleUser,
+                USR_RESETDATE: new Date(),
+            });
+            mockResetTokensRepository.findOne.mockResolvedValueOnce({
+                TKN_ID: 11,
+                USR_ID: 1,
+                TKN_USED_AT: null,
+            });
+
+            const res = await service.verifyResetToken('another-unused-token');
+            expect(res.valid).toBe(true);
+        });
+
+        it('should reject resetPassword if token is already marked TKN_USED_AT in database', async () => {
+            (mockJwtService as any).verifyAsync = vi.fn().mockResolvedValue({
+                sub: 1,
+                type: 'reset_password',
+                exp: Math.floor(Date.now() / 1000) + 3600,
+            });
+            mockUsersRepository.findOne.mockResolvedValue({ ...sampleUser });
+            mockResetTokensRepository.findOne.mockResolvedValueOnce({
+                TKN_ID: 10,
+                USR_ID: 1,
+                TKN_USED_AT: new Date('2026-11-22T12:00:00.000Z'),
+            });
+
+            await expect(
+                service.resetPassword({
+                    token: 'used-token-in-db',
+                    newPassword: 'NewStrongPassword#2026',
+                }),
+            ).rejects.toThrow(BadRequestException);
+        });
+
+        it('should record WELCOME token hash in USERS_RESET_TOKENS on generatePasswordSetupToken', async () => {
+            const res = await service.generatePasswordSetupToken(1);
+            expect(res.token).toBe('mock-jwt-access-token');
+            expect(res.expiresIn).toBe('7d');
+            expect(mockResetTokensRepository.save).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    USR_ID: 1,
+                    TKN_TYPE: 'WELCOME',
+                    TKN_USED_AT: null,
+                    TKN_HASH: createHash('sha256')
+                        .update('mock-jwt-access-token')
+                        .digest('hex'),
+                }),
+            );
         });
     });
 });

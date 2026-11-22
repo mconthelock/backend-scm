@@ -16,6 +16,7 @@ import {
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { OrdersService } from './orders.service.js';
+import { PoApprovalService } from './po-approval.service.js';
 import { CurrentUser } from '../auth/decorators/current-user.decorator.js';
 import { Users } from '../entities/table/users.entity.js';
 import {
@@ -55,7 +56,10 @@ function getSessionId(req: Request): string {
     version: ['1', VERSION_NEUTRAL],
 })
 export class OrdersController {
-    constructor(private readonly ordersService: OrdersService) {}
+    constructor(
+        private readonly ordersService: OrdersService,
+        private readonly poApprovalService: PoApprovalService,
+    ) {}
 
     /**
      * 01. ดึงรายการ PO ทั้งหมด (Pagination, Sorting, Multi-filter)
@@ -269,6 +273,29 @@ export class OrdersController {
             getSessionId(req),
         );
         return successResponse(data, 'Order acknowledged successfully');
+    }
+
+    /**
+     * Post-Approval Revise: Clone PO ที่ Approved แล้วเป็น ORD_ID ใหม่ (DOCREV + 1) และสร้าง Webform ใบใหม่
+     * POST /orders/:id/revise
+     */
+    @Post(':id/revise')
+    @HttpCode(HttpStatus.CREATED)
+    @UseTransaction('dbConnection')
+    @UseForceTransaction()
+    async reviseOrder(
+        @Param('id') id: string,
+        @CurrentUser() user: Users,
+    ) {
+        const data = await this.poApprovalService.reviseApprovedOrder(
+            +id,
+            user,
+        );
+        return successResponse(
+            data,
+            'Revision draft created successfully',
+            HttpStatus.CREATED,
+        );
     }
 
     /**

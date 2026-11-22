@@ -18,6 +18,9 @@ export class Orders {
     @PrimaryGeneratedColumn({ name: 'ORD_ID', type: 'int' })
     ORD_ID: number;
 
+    @Column({ name: 'PARENT_ORD_ID', type: 'int', nullable: true })
+    PARENT_ORD_ID: number | null;
+
     @Column({ name: 'ORD_PONO', type: 'varchar', length: 32 })
     ORD_PONO: string;
 
@@ -129,6 +132,27 @@ export class Orders {
 
     @Column({ name: 'ACKNOWLEDGED_BY', type: 'int', nullable: true })
     ACKNOWLEDGED_BY: number | null;
+
+    @Column({ name: 'WF_NFRMNO', type: 'int', nullable: true })
+    WF_NFRMNO: number | null;
+
+    @Column({ name: 'WF_VORGNO', type: 'varchar', length: 20, nullable: true })
+    WF_VORGNO: string | null;
+
+    @Column({ name: 'WF_CYEAR', type: 'varchar', length: 4, nullable: true })
+    WF_CYEAR: string | null;
+
+    @Column({ name: 'WF_CYEAR2', type: 'varchar', length: 4, nullable: true })
+    WF_CYEAR2: string | null;
+
+    @Column({ name: 'WF_NRUNNO', type: 'int', nullable: true })
+    WF_NRUNNO: number | null;
+
+    @Column({ name: 'APPROVED_AT', type: 'datetime', nullable: true })
+    APPROVED_AT: Date | null;
+
+    @Column({ name: 'APPROVED_BY', type: 'varchar', length: 20, nullable: true })
+    APPROVED_BY: string | null;
 
     @OneToMany(() => OrdersDetail, (detail) => detail.order, {
         cascade: true,

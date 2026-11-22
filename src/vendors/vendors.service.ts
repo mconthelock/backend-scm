@@ -4,12 +4,17 @@ import {
     NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
+import { randomBytes } from 'node:crypto';
 import { Repository } from 'typeorm';
 import { Vendors } from '../entities/table/vendors.entity.js';
 import { VendorsAddress } from '../entities/table/vendors-address.entity.js';
+import { Users } from '../entities/table/users.entity.js';
+import { AuthService } from '../auth/auth.service.js';
+import { MailService } from '../common/mail/mail.service.js';
 import { CreateVendorDto } from './dto/create-vendor.dto.js';
 import { UpdateVendorDto } from './dto/update-vendor.dto.js';
 import { QueryVendorDto } from './dto/query-vendor.dto.js';
+import { SyncVendorDto } from './dto/sync-vendor.dto.js';
 import { VendorsRepository } from './vendors.repository.js';
 
 @Injectable()
@@ -20,6 +25,8 @@ export class VendorsService {
         @InjectRepository(VendorsAddress, 'dbConnection')
         private readonly vendorsAddressRepository: Repository<VendorsAddress>,
         private readonly vndRepo: VendorsRepository,
+        private readonly authService: AuthService,
+        private readonly mailService: MailService,
     ) {}
 
     /**
@@ -184,6 +191,192 @@ export class VendorsService {
         await this.vendorsRepository.delete({ VND_CODE: code });
         return {
             message: `ลบข้อมูลคู่ค้า รหัส '${code}' สำเร็จ`,
+        };
+    }
+
+    /**
+     * Sync (Insert / Update) ข้อมูล Vendor, Address และผู้ใช้งาน SCM จากระบบ PUR-VMM
+     * เรียกใช้เมื่อคนสุดท้ายใน Flow อนุมัติเอกสาร (cst == '2')
+     */
+    async syncFromPurVmm(dto: SyncVendorDto) {
+        const code = dto.VENDCODE.trim();
+        const name = dto.VENDNAME.trim();
+        const now = new Date();
+        const updatedBy = dto.UPDATED_BY?.trim() || 'PUR-VMM';
+
+        const reqTypeUpper = dto.REQTYPE?.trim().toUpperCase() ?? '';
+        const resolvedStatus =
+            dto.VND_STATUS !== undefined
+                ? dto.VND_STATUS
+                : reqTypeUpper.startsWith('D')
+                  ? 2
+                  : 1;
+
+        const existingVendor = await this.vndRepo.findVendorByCode(code);
+        let action: 'created' | 'updated';
+
+        if (existingVendor) {
+            action = 'updated';
+            existingVendor.VND_NAME = name;
+            if (dto.VND_LONGNAME !== undefined) {
+                existingVendor.VND_LONGNAME = dto.VND_LONGNAME.trim() || null;
+            }
+            if (dto.VENDGROUPTYPE !== undefined) {
+                existingVendor.VND_TYPE = dto.VENDGROUPTYPE.trim() || null;
+            }
+            existingVendor.VND_STATUS = resolvedStatus;
+            existingVendor.VND_USERUPDATE = updatedBy;
+            existingVendor.VND_LASTUPDATE = now;
+
+            await this.vndRepo.createVendor(existingVendor);
+        } else {
+            action = 'created';
+            const vendorData: Partial<Vendors> = {
+                VND_CODE: code,
+                VND_NAME: name,
+                VND_LONGNAME: dto.VND_LONGNAME?.trim() || name,
+                VND_TYPE: dto.VENDGROUPTYPE?.trim() || null,
+                VND_STATUS: resolvedStatus,
+                VND_USERUPDATE: updatedBy,
+                VND_REGDATE: now,
+                VND_LASTUPDATE: now,
+            };
+
+            await this.vndRepo.createVendor(vendorData);
+        }
+
+        if (dto.ADDRESSES !== undefined) {
+            await this.vndRepo.deleteAddressesByVendor(code);
+
+            if (dto.ADDRESSES.length > 0) {
+                const addressEntities = dto.ADDRESSES.map((addr) => ({
+                    VENDOR_ID: code,
+                    ADDR_LINE1: addr.ADDR1?.trim() || null,
+                    ADDR_LINE2: addr.ADDR2?.trim() || null,
+                    ADDR_LINE3: addr.STATE?.trim() || null,
+                    ADDR_CITY: addr.CITY?.trim() || null,
+                    ADDR_COUNTRY: this.parseNullableInt(addr.COUNTRY),
+                    ADDR_ZIPCODE: addr.POSTCODE?.trim() || null,
+                    ADDR_STATUS: addr.ADDR_STATUS ?? 1,
+                }));
+                await this.vndRepo.createAddresses(addressEntities);
+            }
+        }
+
+        const numericVendorCode = this.parseNullableInt(code);
+        const createdUsers: Array<Partial<Users>> = [];
+        const updatedUsers: Array<Partial<Users>> = [];
+
+        if (dto.SCMUSER?.length) {
+            const seenLogins = new Set<string>();
+
+            for (const scmUser of dto.SCMUSER) {
+                const login = scmUser.USERNAME.trim();
+                const loginKey = login.toLowerCase();
+                if (!login || seenLogins.has(loginKey)) {
+                    continue;
+                }
+                seenLogins.add(loginKey);
+
+                const userEmail = scmUser.EMAIL.trim();
+                const userName = scmUser.NAME?.trim() || login;
+                const existingUser = await this.vndRepo.findUserByLogin(login);
+
+                if (existingUser) {
+                    if (scmUser.NAME?.trim()) {
+                        existingUser.USR_NAME = scmUser.NAME.trim();
+                    }
+                    existingUser.USR_EMAIL = userEmail;
+                    if (numericVendorCode !== null) {
+                        existingUser.VENDORS = numericVendorCode;
+                    }
+                    if (scmUser.GROUPS !== undefined) {
+                        existingUser.GROUPS = scmUser.GROUPS;
+                    }
+                    if (scmUser.USR_STATUS !== undefined) {
+                        existingUser.USR_STATUS = scmUser.USR_STATUS;
+                    }
+                    existingUser.USR_LASTUPDATE = now;
+
+                    const saved = await this.vndRepo.saveUser(existingUser);
+                    updatedUsers.push(this.pickUserSummary(saved));
+                } else {
+                    const savedUser = await this.vndRepo.saveUser({
+                        USR_LOGIN: login,
+                        USR_NAME: userName,
+                        USR_EMAIL: userEmail,
+                        USR_STATUS: scmUser.USR_STATUS ?? 1,
+                        GROUPS: scmUser.GROUPS ?? 16,
+                        VENDORS: numericVendorCode,
+                        USR_PDPA: 0,
+                        USR_REGISTDATE: now,
+                        USR_LASTUPDATE: now,
+                    });
+
+                    // สุ่มรหัสผ่านที่เดาไม่ได้สำหรับผู้ใช้ใหม่ (ผู้ใช้จะตั้งรหัสผ่านเองผ่านลิงก์ในอีเมล)
+                    const rawPassword =
+                        scmUser.PASSWORD?.trim() ||
+                        randomBytes(32).toString('hex');
+                    await this.vndRepo.saveUserPassword({
+                        USERS: savedUser.USR_ID,
+                        PWD_CURRENT: this.authService.hashPassword(rawPassword),
+                        PWD_PREVIOUS: null,
+                        PWD_UPDATEDATE: now,
+                    });
+
+                    if (savedUser.USR_EMAIL) {
+                        const { token, expiresIn } =
+                            await this.authService.generatePasswordSetupToken(
+                                savedUser.USR_ID,
+                            );
+                        await this.mailService.sendWelcomeUserEmail({
+                            to: savedUser.USR_EMAIL,
+                            recipientName: savedUser.USR_NAME || savedUser.USR_LOGIN,
+                            username: savedUser.USR_LOGIN,
+                            vendorCode: code,
+                            vendorName: name,
+                            setupToken: token,
+                            expiresIn,
+                        });
+                    }
+
+                    createdUsers.push(this.pickUserSummary(savedUser));
+                }
+            }
+        }
+
+        const vendor = await this.findOne(code);
+        return {
+            action,
+            vendor,
+            users: {
+                created: createdUsers,
+                updated: updatedUsers,
+            },
+        };
+    }
+
+    private parseNullableInt(value?: string | number | null): number | null {
+        if (value === null || value === undefined) {
+            return null;
+        }
+        const str = String(value).trim();
+        if (!/^\d+$/.test(str)) {
+            return null;
+        }
+        const parsed = Number.parseInt(str, 10);
+        return Number.isSafeInteger(parsed) ? parsed : null;
+    }
+
+    private pickUserSummary(user: Users) {
+        return {
+            USR_ID: user.USR_ID,
+            USR_LOGIN: user.USR_LOGIN,
+            USR_NAME: user.USR_NAME,
+            USR_EMAIL: user.USR_EMAIL,
+            USR_STATUS: user.USR_STATUS,
+            GROUPS: user.GROUPS,
+            VENDORS: user.VENDORS,
         };
     }
 }

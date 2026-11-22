@@ -15,6 +15,10 @@ import type { StringValue } from 'ms';
 import type { Request } from 'express';
 import { Users } from '../entities/table/users.entity.js';
 import { UsersPassword } from '../entities/table/users-password.entity.js';
+import {
+    ResetTokenType,
+    UsersResetToken,
+} from '../entities/table/users-reset-token.entity.js';
 import { RegisterDto } from './dto/register.dto.js';
 import { ChangePasswordDto } from './dto/change-password.dto.js';
 import { ForgotPasswordDto } from './dto/forgot-password.dto.js';
@@ -32,6 +36,8 @@ export class AuthService {
         private readonly usersRepository: Repository<Users>,
         @InjectRepository(UsersPassword, 'dbConnection')
         private readonly usersPasswordRepository: Repository<UsersPassword>,
+        @InjectRepository(UsersResetToken, 'dbConnection')
+        private readonly resetTokensRepository: Repository<UsersResetToken>,
         private readonly jwtService: JwtService,
         private readonly configService: ConfigService,
         private readonly mailService: MailService,
@@ -426,6 +432,8 @@ export class AuthService {
             expiresIn: resetExpiresIn,
         });
 
+        await this.recordResetToken(user.USR_ID, resetToken, 'RESET_PASSWORD');
+
         // ส่งอีเมลสำหรับรีเซ็ตรหัสผ่านไปยังอีเมลของผู้ใช้ (ผ่าน Mail Service -> Mailpit / SMTP)
         if (user.USR_EMAIL) {
             await this.mailService.sendPasswordResetEmail(
@@ -454,6 +462,31 @@ export class AuthService {
             // ส่ง reset_token กลับไปด้วยเพื่ออำนวยความสะดวกในการทดสอบ/พัฒนา (ใน Production สามารถปิดได้)
             reset_token: resetToken,
         };
+    }
+
+    /**
+     * สร้าง Token สำหรับตั้งรหัสผ่านครั้งแรก (Welcome / Invite)
+     * ใช้ flow เดียวกับ reset_password แต่กำหนดอายุได้ยาวกว่าผ่าน WELCOME_PASSWORD_EXPIRES_IN (default: 7d)
+     */
+    async generatePasswordSetupToken(
+        userId: number,
+        expiresInOverride?: string,
+    ): Promise<{ token: string; expiresIn: string }> {
+        const expiresIn = (expiresInOverride ||
+            this.configService.get<string>('WELCOME_PASSWORD_EXPIRES_IN') ||
+            '7d') as StringValue;
+
+        const token = await this.jwtService.signAsync(
+            {
+                sub: userId,
+                type: 'reset_password',
+            },
+            { expiresIn },
+        );
+
+        await this.recordResetToken(userId, token, 'WELCOME');
+
+        return { token, expiresIn };
     }
 
     /**
@@ -506,6 +539,17 @@ export class AuthService {
                 valid: false,
                 message: 'ไม่พบข้อมูลผู้ใช้งาน หรือบัญชีผู้ใช้งานถูกระงับ',
                 reason: 'USER_INACTIVE',
+            };
+        }
+
+        const tokenRecord = await this.resetTokensRepository.findOne({
+            where: { TKN_HASH: this.hashToken(trimmedToken) },
+        });
+        if (tokenRecord?.TKN_USED_AT) {
+            return {
+                valid: false,
+                message: 'ลิงก์รีเซ็ตรหัสผ่านนี้ถูกใช้งานไปแล้ว หรือหมดอายุการใช้งาน',
+                reason: 'REVOKED',
             };
         }
 
@@ -591,6 +635,26 @@ export class AuthService {
             );
         }
 
+        const tokenHash = this.hashToken(token);
+        const tokenRecord = await this.resetTokensRepository.findOne({
+            where: { TKN_HASH: tokenHash },
+        });
+
+        if (tokenRecord?.TKN_USED_AT) {
+            await this.accessLogService.log({
+                req,
+                program: 'RESET_PASSWORD',
+                user: user.USR_LOGIN,
+                status: 0,
+                reason: 'Token นี้ถูกใช้งานแล้ว หรือหมดอายุการใช้งาน',
+                httpStatus: 400,
+                metadata: { userId: user.USR_ID },
+            });
+            throw new BadRequestException(
+                'Token นี้ถูกใช้งานแล้ว หรือหมดอายุการใช้งาน',
+            );
+        }
+
         const userPassword = await this.usersPasswordRepository.findOne({
             where: { USERS: userId },
         });
@@ -630,7 +694,29 @@ export class AuthService {
             },
         );
 
-        // เพิกถอน resetToken ทันที เพื่อป้องกันการนำกลับมาใช้ซ้ำ (One-time use)
+        // บันทึก TKN_USED_AT ลงฐานข้อมูลสำหรับ Token นี้ (จำสถานะข้าม Server Restart โดยไม่กระทบ Token อื่นที่ยังไม่ถูกใช้)
+        if (tokenRecord) {
+            await this.resetTokensRepository.update(
+                { TKN_ID: tokenRecord.TKN_ID },
+                { TKN_USED_AT: now },
+            );
+        } else {
+            const expiresAt = decoded?.exp
+                ? new Date(decoded.exp * 1000)
+                : now;
+            await this.resetTokensRepository.save(
+                this.resetTokensRepository.create({
+                    USR_ID: userId,
+                    TKN_HASH: tokenHash,
+                    TKN_TYPE: 'RESET_PASSWORD',
+                    TKN_EXPIRES_AT: expiresAt,
+                    TKN_USED_AT: now,
+                    TKN_CREATED_AT: now,
+                }),
+            );
+        }
+
+        // เพิกถอน resetToken ใน Memory เพิ่มเติมเพื่อป้องกันการใช้ซ้ำทันที
         await this.logout(token, req, user);
 
         await this.accessLogService.log({
@@ -686,6 +772,36 @@ export class AuthService {
     isTokenRevoked(token: string): boolean {
         this.cleanupExpiredTokens();
         return this.revokedTokens.has(token);
+    }
+
+    private hashToken(token: string): string {
+        return createHash('sha256').update(token).digest('hex');
+    }
+
+    private async recordResetToken(
+        userId: number,
+        token: string,
+        type: ResetTokenType,
+    ): Promise<void> {
+        const now = new Date();
+        const decoded = this.jwtService.decode(token) as { exp?: number } | null;
+        const fallbackMs =
+            type === 'WELCOME'
+                ? 7 * 24 * 60 * 60 * 1000
+                : 15 * 60 * 1000;
+        const expiresAt = decoded?.exp
+            ? new Date(decoded.exp * 1000)
+            : new Date(now.getTime() + fallbackMs);
+
+        const record = this.resetTokensRepository.create({
+            USR_ID: userId,
+            TKN_HASH: this.hashToken(token),
+            TKN_TYPE: type,
+            TKN_EXPIRES_AT: expiresAt,
+            TKN_USED_AT: null,
+            TKN_CREATED_AT: now,
+        });
+        await this.resetTokensRepository.save(record);
     }
 
     private cleanupExpiredTokens() {

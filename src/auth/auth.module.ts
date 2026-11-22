@@ -10,14 +10,19 @@ import { LocalStrategy } from './strategies/local.strategy.js';
 import { JwtStrategy } from './strategies/jwt.strategy.js';
 import { LocalAuthGuard } from './guards/local-auth.guard.js';
 import { JwtAuthGuard } from './guards/jwt-auth.guard.js';
+import { ApiKeyGuard } from './guards/api-key.guard.js';
 import { Users } from '../entities/table/users.entity.js';
 import { UsersPassword } from '../entities/table/users-password.entity.js';
+import { UsersResetToken } from '../entities/table/users-reset-token.entity.js';
 import { MailModule } from '../common/mail/mail.module.js';
 import { AccessLogModule } from '../common/access-log/access-log.module.js';
 
 @Module({
     imports: [
-        TypeOrmModule.forFeature([Users, UsersPassword], 'dbConnection'),
+        TypeOrmModule.forFeature(
+            [Users, UsersPassword, UsersResetToken],
+            'dbConnection',
+        ),
         PassportModule.register({ defaultStrategy: 'jwt' }),
         MailModule,
         AccessLogModule,
@@ -45,7 +50,8 @@ import { AccessLogModule } from '../common/access-log/access-log.module.js';
         JwtStrategy,
         LocalAuthGuard,
         JwtAuthGuard,
+        ApiKeyGuard,
     ],
-    exports: [AuthService, JwtModule, PassportModule, JwtAuthGuard],
+    exports: [AuthService, JwtModule, PassportModule, JwtAuthGuard, ApiKeyGuard],
 })
 export class AuthModule {}

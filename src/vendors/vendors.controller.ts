@@ -3,10 +3,13 @@ import {
     Controller,
     Delete,
     Get,
+    HttpCode,
+    HttpStatus,
     Param,
     Patch,
     Post,
     Query,
+    UseGuards,
 } from '@nestjs/common';
 import {
     UseForceTransaction,
@@ -16,7 +19,10 @@ import { VendorsService } from './vendors.service.js';
 import { CreateVendorDto } from './dto/create-vendor.dto.js';
 import { UpdateVendorDto } from './dto/update-vendor.dto.js';
 import { QueryVendorDto } from './dto/query-vendor.dto.js';
+import { SyncVendorDto } from './dto/sync-vendor.dto.js';
 import { CurrentUser } from '../auth/decorators/current-user.decorator.js';
+import { Public } from '../auth/decorators/public.decorator.js';
+import { ApiKeyGuard } from '../auth/guards/api-key.guard.js';
 import { Users } from '../entities/table/users.entity.js';
 
 @Controller({
@@ -32,6 +38,20 @@ export class VendorsController {
     @Get()
     findAll(@Query() query: QueryVendorDto) {
         return this.vendorsService.findAll(query);
+    }
+
+    /**
+     * Sync (Insert / Update) ข้อมูลคู่ค้า, ที่อยู่ และผู้ใช้งาน SCM จากระบบ PUR-VMM
+     * ใช้ API Key (x-api-key) สำหรับ server-to-server แทน JWT
+     */
+    @Post('sync')
+    @Public()
+    @UseGuards(ApiKeyGuard)
+    @HttpCode(HttpStatus.OK)
+    @UseTransaction('dbConnection')
+    @UseForceTransaction()
+    syncFromPurVmm(@Body() syncVendorDto: SyncVendorDto) {
+        return this.vendorsService.syncFromPurVmm(syncVendorDto);
     }
 
     /**
