@@ -4,8 +4,6 @@ import {
     Injectable,
     Logger,
     NotFoundException,
-    OnModuleDestroy,
-    OnModuleInit,
 } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource, In } from 'typeorm';
@@ -36,12 +34,8 @@ const IN_FLIGHT_APPROVAL_STATUSES = [
 ];
 
 @Injectable()
-export class PoApprovalService
-    extends BaseRepository
-    implements OnModuleInit, OnModuleDestroy
-{
+export class PoApprovalService extends BaseRepository {
     private readonly logger = new Logger(PoApprovalService.name);
-    private retryTimer: NodeJS.Timeout | null = null;
 
     constructor(
         @InjectDataSource('dbConnection') ds: DataSource,
@@ -68,23 +62,6 @@ export class PoApprovalService
 
     private get eventRepo() {
         return this.getRepository(PoApprovalEvent);
-    }
-
-    onModuleInit() {
-        if (process.env.NODE_ENV === 'test') return;
-        const intervalMs = Number(process.env.OUTBOX_RETRY_INTERVAL_MS || 60000);
-        this.retryTimer = setInterval(() => {
-            this.processPendingOutbox().catch((err) =>
-                this.logger.warn(`Outbox retry tick failed: ${err.message}`),
-            );
-        }, intervalMs);
-    }
-
-    onModuleDestroy() {
-        if (this.retryTimer) {
-            clearInterval(this.retryTimer);
-            this.retryTimer = null;
-        }
     }
 
     /**
