@@ -6,6 +6,7 @@ import { OrdersService } from './orders.service.js';
 import { OrdersRepository } from './orders.repository.js';
 import { PoApprovalRuleService } from './po-approval-rule.service.js';
 import { PoApprovalService } from './po-approval.service.js';
+import { PoFulfillmentService } from './po-fulfillment.service.js';
 import { Orders } from '../entities/table/orders.entity.js';
 import { OrdersDetail } from '../entities/table/orders_detail.js';
 import { OrdersShipmentSchedule } from '../entities/table/orders-shipment-schedule.entity.js';
@@ -39,12 +40,14 @@ import { PoApprovalEvent } from '../entities/table/po-approval-event.entity.js';
         OrdersRepository,
         PoApprovalRuleService,
         PoApprovalService,
+        PoFulfillmentService,
     ],
     exports: [
         OrdersService,
         OrdersRepository,
         PoApprovalRuleService,
         PoApprovalService,
+        PoFulfillmentService,
     ],
 })
 export class OrdersModule {}

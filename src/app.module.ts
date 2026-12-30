@@ -11,6 +11,8 @@ import { TransactionInterceptor } from './common/helpers/transaction.interceptor
 import { AuthModule } from './auth/auth.module.js';
 import { VendorsModule } from './vendors/vendors.module.js';
 import { OrdersModule } from './orders/orders.module.js';
+import { UsersModule } from './users/users.module.js';
+import { ClaimsModule } from './claims/claims.module.js';
 
 @Module({
     imports: [
@@ -20,6 +22,8 @@ import { OrdersModule } from './orders/orders.module.js';
         AuthModule,
         VendorsModule,
         OrdersModule,
+        UsersModule,
+        ClaimsModule,
     ],
     providers: [
         {

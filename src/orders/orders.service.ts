@@ -30,6 +30,195 @@ import { applyDynamicFilters } from '../common/helpers/query.helper.js';
 export class OrdersService {
     constructor(private readonly ordersRepo: OrdersRepository) {}
 
+    async searchForInternal(query: Record<string, any> = {}) {
+        const page = query.page && Number(query.page) > 0 ? Number(query.page) : 1;
+        const limit =
+            query.limit && Number(query.limit) > 0
+                ? Math.min(Number(query.limit), 1000)
+                : 500;
+        const skip = (page - 1) * limit;
+
+        const qb = this.ordersRepo.ordersRepo
+            .createQueryBuilder('ord')
+            .leftJoinAndSelect('ord.details', 'details');
+
+        if (!query.includeAllRevisions) {
+            qb.where('ord.ORD_LATEST = :latest', { latest: 1 });
+        } else {
+            qb.where('1 = 1');
+        }
+
+        if (query.search) {
+            const kw = `%${String(query.search).trim()}%`;
+            qb.andWhere(
+                '(ord.ORD_PONO LIKE :kw OR ord.ORD_REFNO LIKE :kw OR ord.VENDORCODE LIKE :kw OR ord.BUYER LIKE :kw OR ord.ORD_SHIPTO LIKE :kw OR details.ORDD_ITEM LIKE :kw OR details.ORDD_ITEMCODE LIKE :kw OR details.ORDD_DESCRIPTION LIKE :kw OR details.ORDD_DRAWING LIKE :kw)',
+                { kw },
+            );
+        }
+
+        if (query.poNo) {
+            qb.andWhere('ord.ORD_PONO LIKE :poNo', {
+                poNo: `%${String(query.poNo).trim()}%`,
+            });
+        }
+
+        if (query.partNo) {
+            const partKw = `%${String(query.partNo).trim()}%`;
+            qb.andWhere(
+                '(details.ORDD_ITEM LIKE :partKw OR details.ORDD_ITEMCODE LIKE :partKw OR details.ORDD_DESCRIPTION LIKE :partKw OR details.ORDD_DRAWING LIKE :partKw)',
+                { partKw },
+            );
+        }
+
+        if (query.vendorCode) {
+            qb.andWhere('ord.VENDORCODE = :vendorCode', {
+                vendorCode: String(query.vendorCode).trim(),
+            });
+        }
+
+        if (query.plantCode) {
+            qb.andWhere('ord.ORD_SHIPTO = :plantCode', {
+                plantCode: String(query.plantCode).trim(),
+            });
+        }
+
+        if (query.buyer) {
+            qb.andWhere('(ord.BUYER = :buyer OR ord.BUYERCODE = :buyer)', {
+                buyer: String(query.buyer).trim(),
+            });
+        }
+
+        if (query.status !== undefined && query.status !== null && query.status !== '') {
+            const rawStatus = String(query.status).trim().toUpperCase();
+            const statusCode =
+                OrderStatusCodeMap[rawStatus] !== undefined
+                    ? OrderStatusCodeMap[rawStatus]
+                    : !isNaN(Number(rawStatus))
+                      ? Number(rawStatus)
+                      : undefined;
+            if (statusCode !== undefined) {
+                qb.andWhere('ord.ORD_STATUS = :status', { status: statusCode });
+            }
+        }
+
+        const dateType = String(query.dateType || 'ISSUE_DATE').toUpperCase();
+        const dateColumn =
+            dateType === 'TARGET_DELIVERY'
+                ? 'details.ORDD_DUEDATE'
+                : 'ord.ORD_PODATE';
+
+        if (query.dateFrom) {
+            qb.andWhere(`${dateColumn} >= :dateFrom`, {
+                dateFrom: new Date(`${String(query.dateFrom).slice(0, 10)}T00:00:00`),
+            });
+        }
+
+        if (query.dateTo) {
+            qb.andWhere(`${dateColumn} <= :dateTo`, {
+                dateTo: new Date(`${String(query.dateTo).slice(0, 10)}T23:59:59`),
+            });
+        }
+
+        qb.orderBy('ord.ORD_PODATE', 'DESC')
+            .addOrderBy('ord.ORD_ID', 'DESC')
+            .skip(skip)
+            .take(limit);
+
+        const [orders, total] = await qb.getManyAndCount();
+
+        const data = orders.map((order) => {
+            const items = (order.details || [])
+                .slice()
+                .sort((a, b) => Number(a.ORDD_LINE || 0) - Number(b.ORDD_LINE || 0))
+                .map((d) => {
+                    const orderedQty = Number(d.ORDD_QTY || 0);
+                    const unitPrice = Number(d.ORDD_PRICE || 0);
+                    const shippedQty = Number(d.ORDD_SHIPPED_QTY || 0);
+                    const receivedQty = Number(d.ORDD_RECEIVED_QTY || 0);
+                    return {
+                        id: d.ORDD_ID,
+                        lineNo: d.ORDD_LINE,
+                        partNo: d.ORDD_ITEMCODE || d.ORDD_ITEM || '',
+                        description: d.ORDD_DESCRIPTION,
+                        extraDesc: d.ORDD_EXTRADESC || null,
+                        drawingNo: d.ORDD_DRAWING || null,
+                        boi: d.ORDD_BOI || null,
+                        orderedQty,
+                        shippedQty,
+                        remainingQty: Math.max(0, orderedQty - shippedQty),
+                        receivedQty,
+                        unit: d.ORDD_UNIT || 'PCS',
+                        unitPrice,
+                        lineTotal: Number((orderedQty * unitPrice).toFixed(4)),
+                        dueDate: d.ORDD_DUEDATE
+                            ? new Date(d.ORDD_DUEDATE).toISOString().split('T')[0]
+                            : '',
+                        status: d.ORDD_STATUS,
+                        isCancelled: Boolean(d.ORDD_CANCEL),
+                    };
+                });
+
+            const dueDates = items
+                .map((it) => it.dueDate)
+                .filter(Boolean)
+                .sort();
+
+            return {
+                id: order.ORD_ID,
+                parentOrdId: order.PARENT_ORD_ID,
+                poNo: order.ORD_PONO,
+                revision: order.ORD_REVISION,
+                docRev: order.ORD_DOCREV,
+                type: order.ORD_TYPE,
+                issueDate: order.ORD_PODATE
+                    ? new Date(order.ORD_PODATE).toISOString().split('T')[0]
+                    : '',
+                targetDeliveryDate: dueDates[0] || '',
+                refNo: order.ORD_REFNO || null,
+                plantCode: order.ORD_SHIPTO || '',
+                shipBy: order.ORD_SHIPBY || null,
+                currency: order.ORD_CURRENCY || 'THB',
+                paymentTerms: order.ORD_PAYMENT || null,
+                tradeTerms: order.ORD_TRADE || null,
+                vendorCode: order.VENDORCODE,
+                vendorId: order.VENDOR,
+                buyerCode: order.BUYERCODE || null,
+                buyerName: order.BUYER || order.BUYERCODE || '',
+                totalAmount: Number(order.ORD_AMOUNT || 0),
+                statusCode: order.ORD_STATUS,
+                status: OrderStatusNameMap[order.ORD_STATUS] || 'ISSUED',
+                isClosed: Boolean(order.ORD_CLOSED),
+                isLatest: Boolean(order.ORD_LATEST),
+                isRead: Boolean(order.FIRST_READ_AT),
+                firstReadAt: order.FIRST_READ_AT,
+                acknowledgedAt: order.ACKNOWLEDGED_AT,
+                approvedAt: order.APPROVED_AT,
+                approvedBy: order.APPROVED_BY,
+                wfFormKey: order.WF_NRUNNO
+                    ? {
+                          NFRMNO: order.WF_NFRMNO,
+                          VORGNO: order.WF_VORGNO,
+                          CYEAR: order.WF_CYEAR,
+                          CYEAR2: order.WF_CYEAR2,
+                          NRUNNO: order.WF_NRUNNO,
+                      }
+                    : null,
+                itemCount: items.length,
+                items,
+            };
+        });
+
+        return {
+            data,
+            pagination: {
+                page,
+                limit,
+                total,
+                totalPages: Math.ceil(total / limit) || 1,
+            },
+        };
+    }
+
     async search(query: SearchOrdersDto) {
         const { page: rawPage, limit: rawLimit, ...rawFilters } = query;
         const page = rawPage && rawPage > 0 ? Number(rawPage) : 1;
@@ -224,6 +413,8 @@ export class OrdersService {
             };
         });
 
+        const asns = await this.ordersRepo.findAsnsByPoId(order.ORD_ID);
+
         return {
             id: order.ORD_ID,
             parentOrdId: order.PARENT_ORD_ID,
@@ -234,9 +425,14 @@ export class OrdersService {
             issueDate: order.ORD_PODATE
                 ? new Date(order.ORD_PODATE).toISOString().split('T')[0]
                 : '',
+            refNo: order.ORD_REFNO || null,
             plantCode: order.ORD_SHIPTO || 'Amata Plant 2',
-            dockGate: 'Gate B Dock',
+            shipBy: order.ORD_SHIPBY || null,
+            dockGate: asns[0]?.RECEIVING_DOCK || 'Gate B Dock',
+            statusCode: order.ORD_STATUS,
             status: statusName,
+            isClosed: Boolean(order.ORD_CLOSED),
+            isLatest: Boolean(order.ORD_LATEST),
             currency: order.ORD_CURRENCY,
             totalAmount: Number(order.ORD_AMOUNT || 0),
             paymentTerms: order.ORD_PAYMENT,
@@ -262,6 +458,32 @@ export class OrdersService {
                   }
                 : null,
             items,
+            asns: asns.map((asn) => ({
+                id: asn.ASN_ID,
+                asnNo: asn.ASN_NO,
+                barcodeToken: asn.BARCODE_TOKEN,
+                carrierName: asn.CARRIER_NAME,
+                truckPlateNo: asn.TRUCK_PLATE_NO,
+                driverName: asn.DRIVER_NAME,
+                driverPhone: asn.DRIVER_PHONE,
+                dispatchTime: asn.DISPATCH_TIME,
+                estimatedArrivalTime: asn.ESTIMATED_ARRIVAL_TIME,
+                actualArrivalTime: asn.ACTUAL_ARRIVAL_TIME,
+                receivingDock: asn.RECEIVING_DOCK,
+                status: asn.STATUS,
+                receiveTime: asn.RECEIVE_TIME,
+                items: (asn.items || []).map((ai) => ({
+                    id: ai.ID,
+                    poItemId: ai.PO_ITEM_ID,
+                    shipmentScheduleId: ai.SHIPMENT_SCHEDULE_ID,
+                    dispatchQty: Number(ai.DISPATCH_QTY || 0),
+                    receivedQty: Number(ai.RECEIVED_QTY || 0),
+                    rejectedQty: Number(ai.REJECTED_QTY || 0),
+                    lotBatchNo: ai.LOT_BATCH_NO,
+                    packageCrateNo: ai.PACKAGE_CRATE_NO,
+                    qaStatus: ai.QA_STATUS,
+                })),
+            })),
         };
     }
 

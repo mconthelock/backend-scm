@@ -48,7 +48,9 @@ export class OrdersRepository extends BaseRepository {
         if (typeof idOrPoNo === 'number' || !isNaN(Number(idOrPoNo))) {
             qb.where('order.ORD_ID = :id', { id: Number(idOrPoNo) });
         } else {
-            qb.where('order.ORD_PONO = :poNo', { poNo: idOrPoNo });
+            qb.where('order.ORD_PONO = :poNo', { poNo: idOrPoNo })
+                .orderBy('order.ORD_LATEST', 'DESC')
+                .addOrderBy('order.ORD_DOCREV', 'DESC');
         }
 
         return qb.getOne();
@@ -91,6 +93,14 @@ export class OrdersRepository extends BaseRepository {
         return this.asnRepo.findOne({
             where: { ASN_NO: asnNo },
             relations: { items: true },
+        });
+    }
+
+    async findAsnsByPoId(poId: number) {
+        return this.asnRepo.find({
+            where: { PO_ID: poId },
+            relations: { items: true },
+            order: { CREATED_AT: 'DESC' },
         });
     }
 

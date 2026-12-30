@@ -154,6 +154,12 @@ export class Orders {
     @Column({ name: 'APPROVED_BY', type: 'varchar', length: 20, nullable: true })
     APPROVED_BY: string | null;
 
+    @Column({ name: 'CLOSED_AT', type: 'datetime', nullable: true })
+    CLOSED_AT: Date | null;
+
+    @Column({ name: 'CLOSED_BY', type: 'varchar', length: 50, nullable: true })
+    CLOSED_BY: string | null;
+
     @OneToMany(() => OrdersDetail, (detail) => detail.order, {
         cascade: true,
     })

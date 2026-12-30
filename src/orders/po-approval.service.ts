@@ -17,6 +17,7 @@ import { PoApprovalEvent } from '../entities/table/po-approval-event.entity.js';
 import { PoApprovalRuleService } from './po-approval-rule.service.js';
 import { OrderStatus, OrderStatusNameMap } from './dto/order-status.enum.js';
 import { ImportOrderDto } from './dto/import-order.dto.js';
+import { CreateOrdersFromPrDto } from './dto/create-orders-from-pr.dto.js';
 import { UpdateOrderDraftDto } from './dto/update-order-draft.dto.js';
 import { ApprovalCallbackDto } from './dto/approval-callback.dto.js';
 import { Users } from '../entities/table/users.entity.js';
@@ -42,6 +43,122 @@ export class PoApprovalService extends BaseRepository {
         private readonly ruleService: PoApprovalRuleService,
     ) {
         super(ds);
+    }
+
+    /**
+     * สร้างเลขที่ PO อัตโนมัติรูปแบบ AMEC + running 8 หลัก (เช่น AMEC00000001)
+     */
+    private async generateNextAmecPoNo(): Promise<string> {
+        const rows = await this.ordersRepo
+            .createQueryBuilder('o')
+            .select('MAX(o.ORD_PONO)', 'maxPoNo')
+            .where("o.ORD_PONO REGEXP '^AMEC[0-9]{8}$'")
+            .getRawOne<{ maxPoNo?: string | null }>();
+
+        const maxPoNo = String(rows?.maxPoNo ?? '').trim();
+        const currentSeq = /^AMEC(\d{8})$/.test(maxPoNo)
+            ? Number.parseInt(maxPoNo.slice(4), 10)
+            : 0;
+        const nextSeq = currentSeq + 1;
+        return `AMEC${String(nextSeq).padStart(8, '0')}`;
+    }
+
+    /**
+     * Auto-Create PO จาก PR ที่ผ่านการอนุมัติ (แบ่ง PO แยกตาม Vendor อัตโนมัติ)
+     */
+    async createOrdersFromPr(dto: CreateOrdersFromPrDto) {
+        const prNo = dto.prNo.trim();
+        if (!dto.groups || dto.groups.length === 0) {
+            throw new BadRequestException(
+                'ต้องมีรายการสินค้าอย่างน้อย 1 Vendor Group สำหรับสร้าง PO',
+            );
+        }
+
+        // Idempotency: หาก PR นี้เคยสร้าง AMEC PO ไปแล้ว ให้คืนรายการเดิม
+        const existingOrders = await this.ordersRepo
+            .createQueryBuilder('o')
+            .where('o.ORD_REFNO = :prNo', { prNo })
+            .andWhere("o.ORD_PONO LIKE 'AMEC%'")
+            .orderBy('o.ORD_ID', 'ASC')
+            .getMany();
+
+        if (existingOrders.length > 0) {
+            return {
+                prNo,
+                idempotent: true,
+                createdCount: existingOrders.length,
+                orders: existingOrders.map((o) => ({
+                    ordId: o.ORD_ID,
+                    poNo: o.ORD_PONO,
+                    vendorCode: o.VENDORCODE,
+                    totalAmount: Number(o.ORD_AMOUNT ?? 0),
+                    status: o.ORD_STATUS,
+                })),
+            };
+        }
+
+        const createdOrders: Array<{
+            ordId: number;
+            poNo: string;
+            vendorCode: string;
+            totalAmount: number;
+            status: string | number;
+        }> = [];
+
+        for (const group of dto.groups) {
+            const vendorCode = group.vendorCode.trim();
+            const poNo = await this.generateNextAmecPoNo();
+            const vendorId =
+                Number.parseInt(vendorCode.replace(/\D/g, ''), 10) || 0;
+
+            const imported = await this.importOrder({
+                poNo,
+                ordType: dto.ordType ?? 2,
+                poDate: dto.poDate,
+                refNo: prNo,
+                currency: group.currency || 'THB',
+                vendorCode,
+                vendorId,
+                vendorName: group.vendorName ?? null,
+                buyerEmpNo: dto.buyerEmpNo ?? null,
+                buyerComment: dto.buyerComment ?? null,
+                items: group.items.map((item, idx) => ({
+                    line: item.line || idx + 1,
+                    item: item.item ?? null,
+                    itemCode: item.itemCode ?? null,
+                    description: item.description,
+                    qty: Number(item.qty),
+                    unit: item.unit || 'PCS',
+                    price: Number(item.price),
+                    dueDate: item.dueDate,
+                    buyerComment: item.buyerComment ?? null,
+                })),
+            });
+
+            const groupTotal = Number(
+                group.items
+                    .reduce(
+                        (sum, it) => sum + Number(it.qty) * Number(it.price),
+                        0,
+                    )
+                    .toFixed(4),
+            );
+
+            createdOrders.push({
+                ordId: imported.ordId,
+                poNo: imported.poNo,
+                vendorCode,
+                totalAmount: groupTotal,
+                status: imported.status,
+            });
+        }
+
+        return {
+            prNo,
+            idempotent: false,
+            createdCount: createdOrders.length,
+            orders: createdOrders,
+        };
     }
 
     private get ordersRepo() {
