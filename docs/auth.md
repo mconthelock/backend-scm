@@ -37,9 +37,8 @@ DB_PASSWORD="******"
 DB_DATABASE="*****"
 
 # การตั้งค่า JWT และการเข้ารหัส
-JWT_SECRET="amec-scm-jwt-secret-key"
+JWT_SECRET="<CHANGE_ME_STRONG_RANDOM_SECRET_AT_LEAST_32_BYTES>"
 JWT_EXPIRES_IN="1d"
-PASSWORD_HASH_ALGO="sha256" # md5, sha256 หรือ sha512
 ```
 
 ---

@@ -1,5 +1,3 @@
-import { FiltersDto } from './filter.dto.js';
-
 function normalizeDateFilter(value: any, isEnd = false) {
     if (value instanceof Date) {
         const date = new Date(value);
@@ -25,8 +23,28 @@ function normalizeDateFilter(value: any, isEnd = false) {
     return value;
 }
 
-export async function applyDynamicFilters(qb: any, filters: any, alias: string) {
-    if (!filters) return;
+const SAFE_IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function isAllowedField(
+    field: string,
+    allowedFields?: readonly string[],
+): boolean {
+    if (!SAFE_IDENTIFIER_RE.test(field)) {
+        return false;
+    }
+    if (allowedFields && !allowedFields.includes(field)) {
+        return false;
+    }
+    return true;
+}
+
+export async function applyDynamicFilters(
+    qb: any,
+    filters: any,
+    alias: string,
+    allowedFields?: readonly string[],
+) {
+    if (!filters || !SAFE_IDENTIFIER_RE.test(alias)) return;
 
     const directFilters: Array<{ key: string; value: any }> = [];
     const rangeFilters = new Map<string, { start?: any; end?: any }>();
@@ -40,18 +58,27 @@ export async function applyDynamicFilters(qb: any, filters: any, alias: string) 
             !Array.isArray(value) &&
             Object.prototype.toString.call(value) === '[object Object]'
         ) {
-            await applyDynamicFilters(qb, value, key);
+            if (isAllowedField(key, allowedFields)) {
+                await applyDynamicFilters(qb, value, key, allowedFields);
+            }
             continue;
         }
 
         if (key.startsWith('START_') || key.startsWith('END_')) {
             const field = key.replace(/^START_/, '').replace(/^END_/, '');
+            if (!isAllowedField(field, allowedFields)) {
+                continue;
+            }
             const currentRange = rangeFilters.get(field) ?? {};
 
             if (key.startsWith('START_')) currentRange.start = value;
             else currentRange.end = value;
 
             rangeFilters.set(field, currentRange);
+            continue;
+        }
+
+        if (!isAllowedField(key, allowedFields)) {
             continue;
         }
 
@@ -236,139 +263,4 @@ export async function extractOp(str: string) {
     const op = operators.find((o) => str.startsWith(o)) || '=';
     const val = str.replace(op, '').trim();
     return { op, val };
-}
-
-// Parses "BETWEEN '20260907' AND '20261007'" into ['20260907', '20261007']
-function parseBetweenValue(value: string): [string, string] {
-    const match = value.match(
-        /^\s*BETWEEN\s+'?([^']+?)'?\s+AND\s+'?([^']+?)'?\s*$/i,
-    );
-    if (match) return [match[1], match[2]];
-    return ['', ''];
-}
-
-export async function parseConditionString(condition: FiltersDto) {
-    const operatorMap: Record<string, string> = {
-        eq: '=',
-        ne: '!=',
-        gt: '>',
-        gte: '>=',
-        lt: '<',
-        lte: '<=',
-    };
-
-    let query = '';
-    condition.filters?.forEach((f, i) => {
-        const and = query != '' ? 'AND' : '';
-        let sep;
-        switch (f.type) {
-            case 'number':
-                sep = '';
-                break;
-            default:
-                sep = `'`;
-                break;
-        }
-
-        // Auto-detect raw "BETWEEN 'x' AND 'y'" value even if op wasn't set to 'between'
-        if (typeof f.value === 'string' && /^\s*BETWEEN\s+/i.test(f.value)) {
-            const [betweenStart, betweenEnd] = parseBetweenValue(f.value);
-            query += ` ${and} ${f.field} BETWEEN ${sep}${betweenStart}${sep} AND ${sep}${betweenEnd}${sep}`;
-            return;
-        }
-
-        switch (f.op) {
-            case 'like':
-                query += ` ${and} ${f.field} LIKE '%${f.value}%'`;
-                break;
-
-            case 'startsWith':
-                query += ` ${and} ${f.field} LIKE '${f.value}%'`;
-                break;
-
-            case 'endsWith':
-                query += ` ${and} ${f.field} LIKE '%${f.value}'`;
-                break;
-
-            case 'in':
-                let inValues = '';
-                if (Array.isArray(f.value))
-                    inValues = f.value
-                        .map((v) => `${sep}${v}${sep}`)
-                        .join(', ');
-                query += ` ${and} ${f.field} IN (${inValues})`;
-                break;
-
-            case 'notIn':
-                let notInValues = '';
-                if (Array.isArray(f.value))
-                    notInValues = f.value
-                        .map((v) => `${sep}${v}${sep}`)
-                        .join(', ');
-                query += ` ${and} ${f.field} NOT IN (${notInValues})`;
-                break;
-
-            case 'between': {
-                const [betweenStart, betweenEnd] = parseBetweenValue(f.value);
-                query += ` ${and} ${f.field} BETWEEN ${sep}${betweenStart}${sep} AND ${sep}${betweenEnd}${sep}`;
-                break;
-            }
-
-            case 'isNull':
-                query += ` ${and} ${f.field} IS NULL`;
-                break;
-
-            case 'isNotNull':
-                query += ` ${and} ${f.field} IS NOT NULL`;
-                break;
-
-            default:
-                if (f.op && operatorMap[f.op]) {
-                    query += ` ${and} ${f.field} ${operatorMap[f.op]} ${sep}${f.value}${sep}`;
-                }
-        }
-    });
-    return query !== '' ? ` WHERE ${query}` : '';
-}
-
-export async function parseCreateString(condition: FiltersDto, table: string) {
-    let column = '',
-        values = '';
-    condition.filters?.forEach((f, i) => {
-        let sep;
-        switch (f.type) {
-            case 'number':
-                sep = '';
-                break;
-            default:
-                sep = `'`;
-                break;
-        }
-        column += `${i > 0 ? ', ' : ''}${f.field}`;
-        values += `${i > 0 ? ', ' : ''}${sep}${f.value}${sep}`;
-    });
-    return `INSERT INTO ${table} (${column}) VALUES (${values})`;
-}
-
-export async function parseUpdateString(
-    value: FiltersDto,
-    condition: FiltersDto,
-    table: string,
-) {
-    let column = '';
-    const conditionString = await parseConditionString(condition);
-    value.filters?.forEach((f, i) => {
-        let sep;
-        switch (f.type) {
-            case 'number':
-                sep = '';
-                break;
-            default:
-                sep = `'`;
-                break;
-        }
-        column += `${i > 0 ? ', ' : ''}${f.field} = ${sep}${f.value}${sep}`;
-        //values += `${i > 0 ? ', ' : ''}${sep}${f.value}${sep}`;
-    });
-    return `UPDATE ${table}  SET ${column} ${conditionString}`;
 }

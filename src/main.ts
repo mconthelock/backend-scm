@@ -5,6 +5,7 @@ import {
     ValidationError,
     VersioningType,
 } from '@nestjs/common';
+import helmet from 'helmet';
 import { AppModule } from './app.module.js';
 import { NestExpressApplication } from '@nestjs/platform-express';
 
@@ -13,11 +14,29 @@ async function bootstrap() {
         logger: ['error', 'warn'],
     });
 
+    // ตั้งค่า trust proxy จาก env (default: false เพื่อป้องกันการปลอม X-Forwarded-For)
+    const trustProxyEnv = process.env.TRUST_PROXY?.trim();
+    if (trustProxyEnv) {
+        if (trustProxyEnv === 'true') {
+            app.set('trust proxy', 1);
+        } else if (trustProxyEnv !== 'false') {
+            const numHops = Number(trustProxyEnv);
+            app.set(
+                'trust proxy',
+                Number.isInteger(numHops) ? numHops : trustProxyEnv,
+            );
+        }
+    }
+
+    app.use(helmet());
+
     app.setGlobalPrefix('api');
     app.enableVersioning({
         type: VersioningType.URI,
         defaultVersion: '1',
     });
+
+    const isProduction = process.env.NODE_ENV === 'production';
 
     app.enableCors({
         origin: (origin, cb) => {
@@ -26,11 +45,12 @@ async function bootstrap() {
                 const u = new URL(origin);
                 const host = u.hostname.toLowerCase();
                 if (
-                    origin === 'http://localhost:8080' ||
                     host === 'mitsubishielevatorasia.co.th' ||
                     host.endsWith('.mitsubishielevatorasia.co.th') ||
-                    host === 'localhost' ||
-                    host === '127.0.0.1'
+                    (!isProduction &&
+                        (origin === 'http://localhost:8080' ||
+                            host === 'localhost' ||
+                            host === '127.0.0.1'))
                 ) {
                     return cb(null, true);
                 }

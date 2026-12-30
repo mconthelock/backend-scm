@@ -11,6 +11,7 @@ import {
     UseGuards,
 } from '@nestjs/common';
 import type { Request } from 'express';
+import { Throttle } from '@nestjs/throttler';
 import { ExtractJwt } from 'passport-jwt';
 import { AuthService } from './auth.service.js';
 import { LoginDto } from './dto/login.dto.js';
@@ -22,6 +23,7 @@ import { VerifyResetTokenDto } from './dto/verify-reset-token.dto.js';
 import { LocalAuthGuard } from './guards/local-auth.guard.js';
 import { CurrentUser } from './decorators/current-user.decorator.js';
 import { Public } from './decorators/public.decorator.js';
+import { Roles, UserRole } from './decorators/roles.decorator.js';
 import { Users } from '../entities/table/users.entity.js';
 
 @Controller({
@@ -36,6 +38,7 @@ export class AuthController {
      * เปิดเป็น Public ไม่ต้องใช้ JWT Token
      */
     @Public()
+    @Throttle({ default: { limit: 10, ttl: 60_000 } })
     @UseGuards(LocalAuthGuard)
     @Post('login')
     @HttpCode(HttpStatus.OK)
@@ -48,8 +51,9 @@ export class AuthController {
     }
 
     /**
-     * ลงทะเบียนผู้ใช้งานใหม่ (เฉพาะระบบภายใน/ผู้ที่ล็อกอินแล้วเท่านั้น)
+     * ลงทะเบียนผู้ใช้งานใหม่ (เฉพาะเจ้าหน้าที่ภายใน AMEC เท่านั้น)
      */
+    @Roles(UserRole.INTERNAL)
     @Post('register')
     register(
         @Body() registerDto: RegisterDto,
@@ -71,6 +75,7 @@ export class AuthController {
      * ร้องขอการรีเซ็ตรหัสผ่าน (ลืมรหัสผ่าน)
      */
     @Public()
+    @Throttle({ default: { limit: 5, ttl: 60_000 } })
     @Post('forgot-password')
     @HttpCode(HttpStatus.OK)
     forgotPassword(
@@ -85,6 +90,7 @@ export class AuthController {
      * รองรับทั้ง Query String เช่น GET /auth/verify-reset-token?token=...
      */
     @Public()
+    @Throttle({ default: { limit: 10, ttl: 60_000 } })
     @Get('verify-reset-token')
     verifyResetToken(@Query('token') token: string) {
         return this.authService.verifyResetToken(token);
@@ -94,6 +100,7 @@ export class AuthController {
      * ตรวจสอบว่า Reset Password Token ยังใช้งานได้หรือไม่ (POST /auth/verify-reset-token)
      */
     @Public()
+    @Throttle({ default: { limit: 10, ttl: 60_000 } })
     @Post('verify-reset-token')
     @HttpCode(HttpStatus.OK)
     verifyResetTokenPost(@Body() verifyResetTokenDto: VerifyResetTokenDto) {
@@ -104,6 +111,7 @@ export class AuthController {
      * ตั้งรหัสผ่านใหม่ด้วย Reset Token
      */
     @Public()
+    @Throttle({ default: { limit: 5, ttl: 60_000 } })
     @Post('reset-password')
     @HttpCode(HttpStatus.OK)
     resetPassword(

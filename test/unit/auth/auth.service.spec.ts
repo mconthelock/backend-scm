@@ -173,15 +173,62 @@ describe('AuthService', () => {
             expect(result?.USR_LOGIN).toBe('tester');
         });
 
-        it('should throw ForbiddenException when user is inactive (USR_STATUS !== 1)', async () => {
+        it('should return null when user is inactive (USR_STATUS !== 1) to prevent username enumeration', async () => {
             mockUsersRepository.findOne.mockResolvedValue({
                 ...sampleUser,
                 USR_STATUS: 0,
             });
+            mockUsersPasswordRepository.findOne.mockResolvedValue({
+                USERS: 1,
+                PWD_CURRENT: service.hashPassword('Secret123!'),
+                PWD_PREVIOUS: null,
+                PWD_UPDATEDATE: new Date(),
+            });
+
+            const result = await service.validateUser('tester', 'Secret123!');
+            expect(result).toBeNull();
+        });
+
+        it('should auto-rehash legacy SHA-256 password to scrypt on successful login', async () => {
+            const legacyHash = createHash('sha256')
+                .update('Secret123!')
+                .digest('hex');
+            mockUsersRepository.findOne.mockResolvedValue({ ...sampleUser });
+            mockUsersPasswordRepository.findOne.mockResolvedValue({
+                USERS: 1,
+                PWD_CURRENT: legacyHash,
+                PWD_PREVIOUS: null,
+                PWD_UPDATEDATE: new Date(),
+            });
+            mockUsersPasswordRepository.save.mockImplementation(async (p) => p);
+
+            const result = await service.validateUser('tester', 'Secret123!');
+            expect(result).toBeDefined();
+            expect(mockUsersPasswordRepository.save).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    USERS: 1,
+                    PWD_CURRENT: expect.stringMatching(/^scrypt\$/),
+                }),
+            );
+        });
+
+        it('should lock account temporarily after 5 consecutive failed logins', async () => {
+            mockUsersRepository.findOne.mockResolvedValue({ ...sampleUser });
+            mockUsersPasswordRepository.findOne.mockResolvedValue({
+                USERS: 1,
+                PWD_CURRENT: service.hashPassword('Secret123!'),
+                PWD_PREVIOUS: null,
+                PWD_UPDATEDATE: new Date(),
+            });
+
+            for (let i = 0; i < 5; i++) {
+                const res = await service.validateUser('locktest', 'WrongPass');
+                expect(res).toBeNull();
+            }
 
             await expect(
-                service.validateUser('tester', 'Secret123!'),
-            ).rejects.toThrow(ForbiddenException);
+                service.validateUser('locktest', 'Secret123!'),
+            ).rejects.toThrow();
         });
 
         it('should return null when password does not match', async () => {
@@ -235,10 +282,27 @@ describe('AuthService', () => {
             expect(mockUsersPasswordRepository.save).toHaveBeenCalledWith(
                 expect.objectContaining({
                     USERS: 2,
-                    PWD_CURRENT: service.hashPassword('Password123'),
+                    PWD_CURRENT: expect.stringMatching(/^scrypt\$/),
                     PWD_PREVIOUS: null,
                 }),
             );
+            const savedPwd = mockUsersPasswordRepository.save.mock.calls[0][0];
+            expect(service.verifyPassword('Password123', savedPwd.PWD_CURRENT)).toBe(true);
+        });
+
+        it('should throw ForbiddenException if a vendor user attempts to register a user', async () => {
+            await expect(
+                service.register(
+                    {
+                        USR_LOGIN: 'escalated',
+                        password: 'Password1234',
+                        USR_NAME: 'Escalated',
+                        USR_EMAIL: 'esc@example.com',
+                    },
+                    undefined,
+                    { ...sampleUser, GROUPS: 16, VENDORS: 42 },
+                ),
+            ).rejects.toThrow(ForbiddenException);
         });
 
         it('should throw ConflictException if USR_LOGIN already exists', async () => {
@@ -258,7 +322,6 @@ describe('AuthService', () => {
     describe('changePassword', () => {
         it('should move current password to PWD_PREVIOUS and update PWD_CURRENT', async () => {
             const oldHash = service.hashPassword('OldPass123');
-            const newHash = service.hashPassword('NewPass456');
 
             mockUsersRepository.findOne.mockResolvedValue({ ...sampleUser });
             mockUsersPasswordRepository.findOne.mockResolvedValue({
@@ -272,7 +335,7 @@ describe('AuthService', () => {
 
             const res = await service.changePassword(1, {
                 currentPassword: 'OldPass123',
-                newPassword: 'NewPass456',
+                newPassword: 'NewPass45678',
             });
 
             expect(res.message).toBe('เปลี่ยนรหัสผ่านสำเร็จ');
@@ -280,9 +343,13 @@ describe('AuthService', () => {
                 expect.objectContaining({
                     USERS: 1,
                     PWD_PREVIOUS: oldHash,
-                    PWD_CURRENT: newHash,
+                    PWD_CURRENT: expect.stringMatching(/^scrypt\$/),
                 }),
             );
+            const savedPwd = mockUsersPasswordRepository.save.mock.calls[0][0];
+            expect(
+                service.verifyPassword('NewPass45678', savedPwd.PWD_CURRENT),
+            ).toBe(true);
         });
 
         it('should throw UnauthorizedException when currentPassword is wrong', async () => {
@@ -338,13 +405,13 @@ describe('AuthService', () => {
             expect(res.reset_token).toBeUndefined();
         });
 
-        it('should return reset_token when identifier exists', async () => {
+        it('should not expose reset_token in response when identifier exists', async () => {
             mockUsersRepository.findOne.mockResolvedValue({ ...sampleUser });
             const res = await service.forgotPassword({
                 identifier: 'tester',
             });
             expect(res.message).toContain('หากข้อมูลผู้ใช้งานถูกต้อง');
-            expect(res.reset_token).toBe('mock-jwt-access-token');
+            expect((res as any).reset_token).toBeUndefined();
             expect(mockMailService.sendPasswordResetEmail).toHaveBeenCalledWith(
                 sampleUser.USR_EMAIL,
                 sampleUser.USR_NAME,
@@ -441,7 +508,7 @@ describe('AuthService', () => {
             expect(res.reason).toBe('USER_INACTIVE');
         });
 
-        it('should return valid: true with details if token is valid and user is active', async () => {
+        it('should return valid: true without leaking PII if token is valid and user is active', async () => {
             const exp = Math.floor(Date.now() / 1000) + 900;
             (mockJwtService as any).verifyAsync = vi.fn().mockResolvedValue({
                 sub: 1,
@@ -452,10 +519,38 @@ describe('AuthService', () => {
 
             const res = await service.verifyResetToken('valid-active-token');
             expect(res.valid).toBe(true);
-            expect(res.userId).toBe(1);
-            expect(res.username).toBe(sampleUser.USR_LOGIN);
-            expect(res.email).toBe(sampleUser.USR_EMAIL);
+            expect((res as any).userId).toBeUndefined();
+            expect((res as any).username).toBeUndefined();
+            expect((res as any).email).toBeUndefined();
             expect(res.expiresAt).toBeDefined();
+        });
+
+        it('should invalidate JWT in validateJwtPayload if password was changed after token issuance', async () => {
+            const resetDate = new Date('2026-12-30T10:00:00Z');
+            mockUsersRepository.findOne.mockResolvedValue({
+                ...sampleUser,
+                USR_RESETDATE: resetDate,
+            });
+
+            const stale = await service.validateJwtPayload({
+                sub: 1,
+                username: 'tester',
+                name: 'Test User',
+                email: 'tester@example.com',
+                groups: 16,
+                pwdChangedAt: resetDate.getTime() - 60_000,
+            });
+            expect(stale).toBeNull();
+
+            const fresh = await service.validateJwtPayload({
+                sub: 1,
+                username: 'tester',
+                name: 'Test User',
+                email: 'tester@example.com',
+                groups: 16,
+                pwdChangedAt: resetDate.getTime(),
+            });
+            expect(fresh).toBeDefined();
         });
 
         it('should return REVOKED if token is marked TKN_USED_AT in database (survives restart)', async () => {

@@ -107,7 +107,7 @@ describe('ClaimsService (Phase 2A)', () => {
 
     it('2A.2 publishClaim creates CLAIM_MAIN with DOCUMENT_STATUS=10, items, attachments, and notifies vendor', async () => {
         const res = await service.publishClaim({
-            sclNo: 'QC-SCL26-000001',
+            sclNo: 'QA-SCL26-000001',
             wfFormKey: '28-000401-26-2026-1',
             ordId: 1001,
             amecOpinion: 'Request Replacement Part',
@@ -131,7 +131,7 @@ describe('ClaimsService (Phase 2A)', () => {
         });
 
         expect(res.mainCsId).toBe(501);
-        expect(res.mainCsNum).toBe('QC-SCL26-000001');
+        expect(res.mainCsNum).toBe('QA-SCL26-000001');
         expect(res.documentStatus).toBe(CLAIM_DOC_STATUS.ISSUED_TO_VENDOR);
         expect(mockClaimsRepo.replaceItems).toHaveBeenCalledWith(
             501,
@@ -150,8 +150,8 @@ describe('ClaimsService (Phase 2A)', () => {
     it('2A.3 getClaimDetail returns claim with vendor response fields', async () => {
         mockClaimsRepo.findByIdWithRelations.mockResolvedValueOnce({
             MAIN_CSID: 501,
-            MAIN_CSNUM: 'QC-SCL26-000001',
-            SCL_NO: 'QC-SCL26-000001',
+            MAIN_CSNUM: 'QA-SCL26-000001',
+            SCL_NO: 'QA-SCL26-000001',
             ORDER_POID: 1001,
             ORDER_PONUM: 'AMEC26000001',
             VENDOR_ID: 88,
@@ -182,7 +182,7 @@ describe('ClaimsService (Phase 2A)', () => {
     it('2A.4 closeClaim sets DOCUMENT_STATUS to 20 (REPLACEMENT) or 21 (DEBIT_NOTE) idempotently', async () => {
         const claim = {
             MAIN_CSID: 501,
-            MAIN_CSNUM: 'QC-SCL26-000001',
+            MAIN_CSNUM: 'QA-SCL26-000001',
             DOCUMENT_STATUS: 12,
             MAIN_AMEC_STATUS: 10,
             MAIN_RESOLUTION_TYPE: null,
@@ -202,5 +202,51 @@ describe('ClaimsService (Phase 2A)', () => {
         mockClaimsRepo.findByIdWithRelations.mockResolvedValueOnce(claim);
         const second = await service.closeClaim(501, { resolutionType: 'DEBIT_NOTE' });
         expect(second.alreadyClosed).toBe(true);
+    });
+
+    it('2A.5 publishClaim supports MANUAL mode without ordId/orddId', async () => {
+        mockClaimsRepo.findBySclNo.mockResolvedValueOnce(null);
+        mockClaimsRepo.claimMainRepo.save.mockResolvedValueOnce({
+            MAIN_CSID: 601,
+            MAIN_CSNUM: 'QA-SCL26-000099',
+            DOCUMENT_STATUS: CLAIM_DOC_STATUS.ISSUED_TO_VENDOR,
+            ORDER_POID: null,
+            ORDER_PONUM: null,
+            VENDOR_ID: null,
+        });
+
+        const res = await service.publishClaim({
+            sclNo: 'QA-SCL26-000099',
+            claimMode: 'MANUAL',
+            vendorCode: 'V0088',
+            currency: 'THB',
+            amecOpinion: 'Charge Labor Cost',
+            items: [
+                {
+                    itemCategory: 'LABOR',
+                    itemCode: 'LABOR',
+                    description: 'Rework labor 4 hrs',
+                    rejectQty: 4,
+                    unit: 'HRS',
+                    unitPrice: 500,
+                    claimValue: 2000,
+                },
+            ],
+        });
+
+        expect(mockClaimsRepo.findOrderWithDetails).not.toHaveBeenCalled();
+        expect(mockClaimsRepo.replaceItems).toHaveBeenCalledWith(
+            601,
+            expect.arrayContaining([
+                expect.objectContaining({
+                    ORDD_ID: null,
+                    ORDD_ITEMCODE: 'LABOR',
+                    ORDD_PRICE: 500,
+                    ITEM_CLAIMVALUE: 2000,
+                }),
+            ]),
+        );
+        expect(res.mainCsId).toBe(601);
+        expect(res.ordId).toBeNull();
     });
 });

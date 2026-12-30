@@ -22,9 +22,11 @@ import { QueryVendorDto } from './dto/query-vendor.dto.js';
 import { SyncVendorDto } from './dto/sync-vendor.dto.js';
 import { CurrentUser } from '../auth/decorators/current-user.decorator.js';
 import { Public } from '../auth/decorators/public.decorator.js';
+import { Roles, UserRole } from '../auth/decorators/roles.decorator.js';
 import { ApiKeyGuard } from '../auth/guards/api-key.guard.js';
 import { Users } from '../entities/table/users.entity.js';
 
+@Roles(UserRole.INTERNAL)
 @Controller({
     path: 'vendors',
     version: '1',

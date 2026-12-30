@@ -2,6 +2,8 @@ import {
     BadRequestException,
     ConflictException,
     ForbiddenException,
+    HttpException,
+    HttpStatus,
     Injectable,
     NotFoundException,
     UnauthorizedException,
@@ -10,7 +12,13 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { Repository } from 'typeorm';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import {
+    createHash,
+    randomBytes,
+    randomUUID,
+    scryptSync,
+    timingSafeEqual,
+} from 'node:crypto';
 import type { StringValue } from 'ms';
 import type { Request } from 'express';
 import { Users } from '../entities/table/users.entity.js';
@@ -26,10 +34,23 @@ import { ResetPasswordDto } from './dto/reset-password.dto.js';
 import { JwtPayload } from './interfaces/jwt-payload.interface.js';
 import { MailService } from '../common/mail/mail.service.js';
 import { AccessLogService } from '../common/access-log/access-log.service.js';
+import { isVendorUser } from '../common/helpers/vendor-scope.helper.js';
+
+const SCRYPT_N = 16384;
+const SCRYPT_R = 8;
+const SCRYPT_P = 1;
+const SCRYPT_KEYLEN = 32;
+const MAX_FAILED_LOGIN_ATTEMPTS = 5;
+const LOGIN_LOCKOUT_MS = 15 * 60 * 1000;
+const MAX_REVOKED_TOKENS = 50_000;
 
 @Injectable()
 export class AuthService {
     private readonly revokedTokens = new Map<string, number>();
+    private readonly failedLoginAttempts = new Map<
+        string,
+        { count: number; lockedUntil: number }
+    >();
 
     constructor(
         @InjectRepository(Users, 'dbConnection')
@@ -45,30 +66,74 @@ export class AuthService {
     ) {}
 
     /**
-     * เข้ารหัสรหัสผ่านด้วย MD5, SHA-256 หรือ SHA-512
+     * เข้ารหัสรหัสผ่านด้วย scrypt (พร้อม random salt และ key stretching, ความยาว 114 ตัวอักษร พอดีกับ varchar(128))
+     * ยังคงรองรับการระบุ algorithm เดิม (md5/sha256/sha512) เฉพาะกรณีตรวจสอบ hash เก่า
      */
     hashPassword(
         password: string,
-        algorithm?: 'md5' | 'sha256' | 'sha512',
+        algorithm?: 'scrypt' | 'md5' | 'sha256' | 'sha512',
     ): string {
-        const envAlgo = this.configService
-            .get<string>('PASSWORD_HASH_ALGO')
-            ?.toLowerCase();
-        const algo: 'md5' | 'sha256' | 'sha512' =
-            algorithm ||
-            (envAlgo === 'sha512' || envAlgo === 'md5' ? envAlgo : 'sha256');
-        return createHash(algo).update(password).digest('hex');
+        if (
+            algorithm === 'md5' ||
+            algorithm === 'sha256' ||
+            algorithm === 'sha512'
+        ) {
+            return createHash(algorithm).update(password).digest('hex');
+        }
+        const salt = randomBytes(16).toString('hex');
+        const derived = scryptSync(password, salt, SCRYPT_KEYLEN, {
+            N: SCRYPT_N,
+            r: SCRYPT_R,
+            p: SCRYPT_P,
+        }).toString('hex');
+        return `scrypt$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt}$${derived}`;
+    }
+
+    /**
+     * ตรวจสอบว่าค่า hash เดิมควรอัปเกรดเป็น scrypt หรือไม่
+     */
+    needsPasswordRehash(storedHash: string): boolean {
+        return !storedHash || !storedHash.trim().startsWith('scrypt$');
     }
 
     /**
      * ตรวจสอบรหัสผ่านกับค่า Hash ในตาราง USERS_PASSWORD
-     * รองรับทั้ง MD5 (32 ตัวอักษร), SHA-256 (64 ตัวอักษร) และ SHA-512 (128 ตัวอักษร) อัตโนมัติ
+     * รองรับ scrypt (ค่ามาตรฐานใหม่) และ hash เดิม MD5 (32), SHA-256 (64), SHA-512 (128) อัตโนมัติ
      */
     verifyPassword(plainPassword: string, storedHash: string): boolean {
         if (!storedHash) {
             return false;
         }
-        const normalizedStored = storedHash.trim().toLowerCase();
+        const trimmed = storedHash.trim();
+
+        if (trimmed.startsWith('scrypt$')) {
+            const parts = trimmed.split('$');
+            if (parts.length !== 6) {
+                return false;
+            }
+            const [, nStr, rStr, pStr, salt, expectedHex] = parts;
+            const N = Number(nStr);
+            const r = Number(rStr);
+            const p = Number(pStr);
+            if (!Number.isFinite(N) || !Number.isFinite(r) || !Number.isFinite(p)) {
+                return false;
+            }
+            const expectedBuf = Buffer.from(expectedHex, 'hex');
+            if (expectedBuf.length === 0) {
+                return false;
+            }
+            const derivedBuf = scryptSync(plainPassword, salt, expectedBuf.length, {
+                N,
+                r,
+                p,
+            });
+            if (derivedBuf.length !== expectedBuf.length) {
+                return false;
+            }
+            return timingSafeEqual(derivedBuf, expectedBuf);
+        }
+
+        const normalizedStored = trimmed.toLowerCase();
         let algo: 'md5' | 'sha256' | 'sha512' = 'sha256';
         if (normalizedStored.length === 32) {
             algo = 'md5';
@@ -85,6 +150,38 @@ export class AuthService {
         return timingSafeEqual(bufA, bufB);
     }
 
+    private getLockoutKey(username: string): string {
+        return username.trim().toLowerCase();
+    }
+
+    private recordFailedLogin(username: string): void {
+        const key = this.getLockoutKey(username);
+        const now = Date.now();
+        const existing = this.failedLoginAttempts.get(key);
+        const count =
+            existing && existing.lockedUntil <= now ? existing.count + 1 : 1;
+        const lockedUntil =
+            count >= MAX_FAILED_LOGIN_ATTEMPTS ? now + LOGIN_LOCKOUT_MS : 0;
+        this.failedLoginAttempts.set(key, { count, lockedUntil });
+    }
+
+    private clearFailedLogin(username: string): void {
+        this.failedLoginAttempts.delete(this.getLockoutKey(username));
+    }
+
+    private isAccountLocked(username: string): boolean {
+        const key = this.getLockoutKey(username);
+        const entry = this.failedLoginAttempts.get(key);
+        if (!entry) return false;
+        if (entry.lockedUntil > Date.now()) {
+            return true;
+        }
+        if (entry.lockedUntil > 0 && entry.lockedUntil <= Date.now()) {
+            this.failedLoginAttempts.delete(key);
+        }
+        return false;
+    }
+
     /**
      * ตรวจสอบชื่อผู้ใช้งานและรหัสผ่านสำหรับ LocalStrategy
      */
@@ -93,11 +190,27 @@ export class AuthService {
         password: string,
         req?: Request,
     ): Promise<Users | null> {
+        if (this.isAccountLocked(username)) {
+            await this.accessLogService.log({
+                req,
+                program: 'LOGIN',
+                user: username,
+                status: 0,
+                reason: 'บัญชีถูกล็อกชั่วคราวเนื่องจากเข้าสู่ระบบผิดพลาดหลายครั้ง',
+                httpStatus: 429,
+            });
+            throw new HttpException(
+                'บัญชีถูกล็อกชั่วคราวเนื่องจากกรอกรหัสผ่านผิดหลายครั้ง กรุณาลองใหม่ภายหลัง',
+                HttpStatus.TOO_MANY_REQUESTS,
+            );
+        }
+
         const user = await this.usersRepository.findOne({
             where: { USR_LOGIN: username },
         });
 
         if (!user) {
+            this.recordFailedLogin(username);
             await this.accessLogService.log({
                 req,
                 program: 'LOGIN',
@@ -109,19 +222,6 @@ export class AuthService {
             return null;
         }
 
-        if (user.USR_STATUS !== 1) {
-            await this.accessLogService.log({
-                req,
-                program: 'LOGIN',
-                user: username,
-                status: 0,
-                reason: 'บัญชีผู้ใช้งานถูกระงับการใช้งาน',
-                httpStatus: 403,
-                metadata: { userId: user.USR_ID },
-            });
-            throw new ForbiddenException('บัญชีผู้ใช้งานถูกระงับการใช้งาน');
-        }
-
         const userPassword = await this.usersPasswordRepository.findOne({
             where: { USERS: user.USR_ID },
         });
@@ -130,6 +230,7 @@ export class AuthService {
             !userPassword ||
             !this.verifyPassword(password, userPassword.PWD_CURRENT)
         ) {
+            this.recordFailedLogin(username);
             await this.accessLogService.log({
                 req,
                 program: 'LOGIN',
@@ -140,6 +241,29 @@ export class AuthService {
                 metadata: { userId: user.USR_ID },
             });
             return null;
+        }
+
+        // ตรวจสถานะบัญชีหลังตรวจรหัสผ่านแล้ว และตอบกลับเป็น 401 แบบกลางเพื่อป้องกัน username enumeration
+        if (user.USR_STATUS !== 1) {
+            await this.accessLogService.log({
+                req,
+                program: 'LOGIN',
+                user: username,
+                status: 0,
+                reason: 'บัญชีผู้ใช้งานถูกระงับการใช้งาน',
+                httpStatus: 401,
+                metadata: { userId: user.USR_ID },
+            });
+            return null;
+        }
+
+        this.clearFailedLogin(username);
+
+        // อัปเกรด hash เก่า (MD5/SHA-256/SHA-512) เป็น scrypt อัตโนมัติเมื่อล็อกอินสำเร็จ
+        if (this.needsPasswordRehash(userPassword.PWD_CURRENT)) {
+            userPassword.PWD_CURRENT = this.hashPassword(password);
+            userPassword.PWD_UPDATEDATE = new Date();
+            await this.usersPasswordRepository.save(userPassword);
         }
 
         return user;
@@ -157,6 +281,15 @@ export class AuthService {
             return null;
         }
 
+        // เพิกถอน JWT เก่าอัตโนมัติเมื่อมีการเปลี่ยนหรือรีเซ็ตรหัสผ่าน (ทำงานข้าม server restart และหลาย instance)
+        if (user.USR_RESETDATE) {
+            const resetTimeMs = new Date(user.USR_RESETDATE).getTime();
+            const tokenPwdChangedAt = payload.pwdChangedAt ?? 0;
+            if (resetTimeMs > tokenPwdChangedAt) {
+                return null;
+            }
+        }
+
         return user;
     }
 
@@ -171,6 +304,7 @@ export class AuthService {
         );
         user.USR_LASTLOGIN = now;
 
+        const sessionId = randomUUID();
         const payload: JwtPayload = {
             sub: user.USR_ID,
             username: user.USR_LOGIN,
@@ -179,6 +313,11 @@ export class AuthService {
             groups: user.GROUPS,
             vendors: user.VENDORS,
             type: 'access_token',
+            sid: sessionId,
+            jti: randomUUID(),
+            pwdChangedAt: user.USR_RESETDATE
+                ? new Date(user.USR_RESETDATE).getTime()
+                : 0,
         };
 
         const expiresIn =
@@ -187,6 +326,7 @@ export class AuthService {
 
         await this.accessLogService.log({
             req,
+            sessionId,
             program: 'LOGIN',
             user: user.USR_LOGIN,
             status: 1,
@@ -211,6 +351,11 @@ export class AuthService {
      * ลงทะเบียนผู้ใช้งานใหม่ลงในตาราง USERS และ USERS_PASSWORD
      */
     async register(registerDto: RegisterDto, req?: Request, currentUser?: Users) {
+        if (currentUser && isVendorUser(currentUser)) {
+            throw new ForbiddenException(
+                'บัญชีผู้ใช้งานคู่ค้าไม่มีสิทธิ์สร้างบัญชีผู้ใช้งานใหม่',
+            );
+        }
         const existingUser = await this.usersRepository.findOne({
             where: { USR_LOGIN: registerDto.USR_LOGIN },
         });
@@ -459,8 +604,6 @@ export class AuthService {
         return {
             message:
                 'หากข้อมูลผู้ใช้งานถูกต้อง ระบบได้ดำเนินการส่งคำแนะนำการรีเซ็ตรหัสผ่านแล้ว',
-            // ส่ง reset_token กลับไปด้วยเพื่ออำนวยความสะดวกในการทดสอบ/พัฒนา (ใน Production สามารถปิดได้)
-            reset_token: resetToken,
         };
     }
 
@@ -556,9 +699,6 @@ export class AuthService {
         return {
             valid: true,
             message: 'Token ถูกต้องและยังไม่หมดอายุ สามารถใช้ตั้งรหัสผ่านใหม่ได้',
-            userId: user.USR_ID,
-            username: user.USR_LOGIN,
-            email: user.USR_EMAIL,
             expiresAt: decoded.exp
                 ? new Date(decoded.exp * 1000).toISOString()
                 : undefined,
@@ -748,7 +888,13 @@ export class AuthService {
             const expMs = decoded?.exp
                 ? decoded.exp * 1000
                 : Date.now() + 24 * 60 * 60 * 1000;
-            this.revokedTokens.set(token, expMs);
+            if (this.revokedTokens.size >= MAX_REVOKED_TOKENS) {
+                const oldestKey = this.revokedTokens.keys().next().value;
+                if (oldestKey) {
+                    this.revokedTokens.delete(oldestKey);
+                }
+            }
+            this.revokedTokens.set(this.hashToken(token), expMs);
         }
 
         await this.accessLogService.log({
@@ -771,7 +917,7 @@ export class AuthService {
      */
     isTokenRevoked(token: string): boolean {
         this.cleanupExpiredTokens();
-        return this.revokedTokens.has(token);
+        return this.revokedTokens.has(this.hashToken(token));
     }
 
     private hashToken(token: string): string {

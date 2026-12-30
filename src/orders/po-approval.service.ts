@@ -1,6 +1,7 @@
 import {
     BadRequestException,
     ConflictException,
+    ForbiddenException,
     Injectable,
     Logger,
     NotFoundException,
@@ -21,6 +22,7 @@ import { CreateOrdersFromPrDto } from './dto/create-orders-from-pr.dto.js';
 import { UpdateOrderDraftDto } from './dto/update-order-draft.dto.js';
 import { ApprovalCallbackDto } from './dto/approval-callback.dto.js';
 import { Users } from '../entities/table/users.entity.js';
+import { isVendorUser } from '../common/helpers/vendor-scope.helper.js';
 
 const EDITABLE_DRAFT_STATUSES = [
     OrderStatus.DRAFT_APPROVAL,
@@ -580,6 +582,12 @@ export class PoApprovalService extends BaseRepository {
      * Post-Approval Revise: Clone PO ที่ Approved แล้วเป็น ORD_ID ใหม่ (ORD_DOCREV + 1) และสร้าง Webform ใบใหม่
      */
     async reviseApprovedOrder(ordId: number, currentUser?: Users) {
+        if (currentUser && isVendorUser(currentUser)) {
+            throw new ForbiddenException(
+                'เฉพาะเจ้าหน้าที่ AMEC เท่านั้นที่สามารถสร้างใบ Revise PO ได้',
+            );
+        }
+
         const sourceOrder = await this.ordersRepo.findOne({
             where: { ORD_ID: ordId },
             relations: { details: true },
@@ -762,8 +770,12 @@ export class PoApprovalService extends BaseRepository {
         const webformApiUrl = (
             process.env.WEBFORM_API_URL || 'http://localhost:3001'
         ).replace(/\/$/, '');
-        const internalKey =
-            process.env.INTERNAL_API_KEY || 'amec-scm-internal-dev-key';
+        const internalKey = process.env.INTERNAL_API_KEY?.trim();
+        if (!internalKey) {
+            throw new Error(
+                'INTERNAL_API_KEY environment variable is required to dispatch outbox events',
+            );
+        }
 
         try {
             const payload = JSON.parse(record.PAYLOAD_JSON);

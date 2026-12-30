@@ -13,13 +13,19 @@ import {
 } from 'class-validator';
 
 export class PublishClaimItemDto {
+    @IsOptional()
     @IsInt()
     @Min(1)
-    orddId: number;
+    orddId?: number | null;
 
     @IsOptional()
     @IsInt()
     lineNo?: number;
+
+    @IsOptional()
+    @IsString()
+    @MaxLength(30)
+    itemCategory?: string;
 
     @IsOptional()
     @IsString()
@@ -124,9 +130,15 @@ export class PublishClaimDto {
     @MaxLength(80)
     wfFormKey?: string;
 
+    @IsOptional()
+    @IsString()
+    @MaxLength(20)
+    claimMode?: string;
+
+    @IsOptional()
     @IsInt()
     @Min(1)
-    ordId: number;
+    ordId?: number | null;
 
     @IsOptional()
     @IsString()

@@ -118,6 +118,8 @@ export class ClaimsService {
                 itemLine: item.ITEM_LINE,
                 orddId: item.ORDD_ID,
                 poLineNo: item.ORDD_LINE,
+                itemCategory:
+                    !item.ORDD_ID && item.ORDD_ITEM ? item.ORDD_ITEM : null,
                 itemCode: item.ORDD_ITEMCODE,
                 itemName: item.ORDD_ITEM,
                 description: item.ORDD_DESCRIPTION,
@@ -126,8 +128,15 @@ export class ClaimsService {
                 receivedQty: this.toNum(item.ORDD_RECEIVED_QTY),
                 rejectQty: this.toNum(item.ITEM_REJECT_QTY),
                 unit: item.ORDD_UNIT,
-                unitPrice: this.toNum(item.ORDD_PRICE),
-                claimValue: this.toNum(item.ITEM_CLAIMVALUE),
+                unitPrice:
+                    item.ORDD_PRICE !== null && item.ORDD_PRICE !== undefined
+                        ? this.toNum(item.ORDD_PRICE)
+                        : null,
+                claimValue:
+                    item.ITEM_CLAIMVALUE !== null &&
+                    item.ITEM_CLAIMVALUE !== undefined
+                        ? this.toNum(item.ITEM_CLAIMVALUE)
+                        : null,
                 invoiceNo: item.ITEM_INVOICE,
                 trouble: item.ITEM_TROUBLE,
                 model: item.ITEM_MODEL,
@@ -144,17 +153,20 @@ export class ClaimsService {
     }
 
     /**
-     * 2A.2: Publish approved QC-SCL claim to SCM (CLAIM_MAIN + CLAIM_ITEM + CLAIM_ATTACHED_FILE)
+     * 2A.2: Publish approved QA-SCL claim to SCM (CLAIM_MAIN + CLAIM_ITEM + CLAIM_ATTACHED_FILE)
      * with DOCUMENT_STATUS = 10 (Issued to Vendor) & vendor notification.
      */
     async publishClaim(dto: PublishClaimDto) {
-        const order = await this.claimsRepo.findOrderWithDetails(dto.ordId);
-        if (!order) {
-            throw new NotFoundException(`Order '${dto.ordId}' not found`);
+        let order: any = null;
+        if (dto.ordId) {
+            order = await this.claimsRepo.findOrderWithDetails(dto.ordId);
+            if (!order) {
+                throw new NotFoundException(`Order '${dto.ordId}' not found`);
+            }
         }
 
         const detailMap = new Map(
-            (order.details || []).map((d) => [d.ORDD_ID, d]),
+            ((order?.details as any[]) || []).map((d: any) => [d.ORDD_ID, d]),
         );
 
         let existing: ClaimMain | null = null;
@@ -167,20 +179,31 @@ export class ClaimsService {
 
         let totalClaimValue = 0;
         const normalizedItems = dto.items.map((item, idx) => {
-            const poDetail = detailMap.get(item.orddId);
-            const unitPrice =
-                item.unitPrice ?? (poDetail ? this.toNum(poDetail.ORDD_PRICE) : 0);
+            const poDetail = item.orddId ? detailMap.get(item.orddId) : null;
+            const hasExplicitPrice =
+                item.unitPrice !== undefined && item.unitPrice !== null;
+            const unitPrice = hasExplicitPrice
+                ? this.toNum(item.unitPrice)
+                : poDetail
+                  ? this.toNum(poDetail.ORDD_PRICE)
+                  : null;
             const claimValue =
-                item.claimValue !== undefined
+                item.claimValue !== undefined && item.claimValue !== null
                     ? this.toNum(item.claimValue)
-                    : this.toNum(item.rejectQty * unitPrice);
-            totalClaimValue += claimValue;
+                    : unitPrice !== null
+                      ? this.toNum(item.rejectQty * unitPrice)
+                      : null;
+            totalClaimValue += claimValue ?? 0;
 
             return {
-                ORDD_ID: item.orddId,
+                ORDD_ID: item.orddId ?? null,
                 ORDD_LINE: item.lineNo ?? poDetail?.ORDD_LINE ?? idx + 1,
                 ORDD_ITEMCODE: item.itemCode ?? poDetail?.ORDD_ITEMCODE ?? null,
-                ORDD_ITEM: item.itemName ?? poDetail?.ORDD_ITEM ?? null,
+                ORDD_ITEM:
+                    item.itemName ??
+                    item.itemCategory ??
+                    poDetail?.ORDD_ITEM ??
+                    null,
                 ORDD_DESCRIPTION:
                     item.description ?? poDetail?.ORDD_DESCRIPTION ?? null,
                 ORDD_DRAWING: item.drawing ?? poDetail?.ORDD_DRAWING ?? null,
@@ -208,19 +231,19 @@ export class ClaimsService {
 
         const claimMainEntity = existing
             ? Object.assign(existing, {
-                  ORDER_POID: order.ORD_ID,
-                  ORDER_PONUM: dto.poNo || order.ORD_PONO,
-                  ORDER_PODATE: order.ORD_PODATE,
-                  ORDER_POCURRENCY: order.ORD_CURRENCY,
-                  MAIN_CURRENCY: dto.currency || order.ORD_CURRENCY || 'THB',
+                  ORDER_POID: order?.ORD_ID ?? null,
+                  ORDER_PONUM: dto.poNo || order?.ORD_PONO || null,
+                  ORDER_PODATE: order?.ORD_PODATE ?? null,
+                  ORDER_POCURRENCY: order?.ORD_CURRENCY ?? null,
+                  MAIN_CURRENCY: dto.currency || order?.ORD_CURRENCY || 'THB',
                   MAIN_VALUE: this.toNum(totalClaimValue),
-                  VENDORCODE: dto.vendorCode || order.VENDORCODE,
-                  VENDOR_ID: order.VENDOR,
-                  ADDR: order.ADDR ?? null,
+                  VENDORCODE: dto.vendorCode || order?.VENDORCODE || null,
+                  VENDOR_ID: order?.VENDOR ?? existing.VENDOR_ID ?? null,
+                  ADDR: order?.ADDR ?? existing.ADDR ?? null,
                   MAIN_AMECOPINION: dto.amecOpinion ?? existing.MAIN_AMECOPINION,
                   MAIN_CONTENT: dto.content ?? existing.MAIN_CONTENT,
                   MAIN_REMARK: dto.remark ?? existing.MAIN_REMARK,
-                  MAIN_LOCATION: dto.location ?? existing.MAIN_LOCATION,
+                  MAIN_LOCATION: dto.location ?? existing.MAIN_LOCATION ?? (!order ? 'AMEC' : null),
                   MAIN_ISSUEDATE: dto.issueDate
                       ? new Date(dto.issueDate)
                       : existing.MAIN_ISSUEDATE || now,
@@ -238,19 +261,19 @@ export class ClaimsService {
             : this.claimsRepo.claimMainRepo.create({
                   MAIN_CSNUM: mainCsNum,
                   MAIN_REVISION: null,
-                  ORDER_POID: order.ORD_ID,
-                  ORDER_PONUM: dto.poNo || order.ORD_PONO,
-                  ORDER_PODATE: order.ORD_PODATE,
-                  ORDER_POCURRENCY: order.ORD_CURRENCY,
-                  MAIN_CURRENCY: dto.currency || order.ORD_CURRENCY || 'THB',
+                  ORDER_POID: order?.ORD_ID ?? null,
+                  ORDER_PONUM: dto.poNo || order?.ORD_PONO || null,
+                  ORDER_PODATE: order?.ORD_PODATE ?? null,
+                  ORDER_POCURRENCY: order?.ORD_CURRENCY ?? null,
+                  MAIN_CURRENCY: dto.currency || order?.ORD_CURRENCY || 'THB',
                   MAIN_VALUE: this.toNum(totalClaimValue),
-                  VENDORCODE: dto.vendorCode || order.VENDORCODE,
-                  VENDOR_ID: order.VENDOR,
-                  ADDR: order.ADDR ?? null,
+                  VENDORCODE: dto.vendorCode || order?.VENDORCODE || null,
+                  VENDOR_ID: order?.VENDOR ?? null,
+                  ADDR: order?.ADDR ?? null,
                   MAIN_AMECOPINION: dto.amecOpinion ?? null,
                   MAIN_CONTENT: dto.content ?? null,
                   MAIN_REMARK: dto.remark ?? null,
-                  MAIN_LOCATION: dto.location ?? null,
+                  MAIN_LOCATION: dto.location ?? (!order ? 'AMEC' : null),
                   MAIN_ISSUEDATE: dto.issueDate ? new Date(dto.issueDate) : now,
                   MAIN_LATEST_FLG: 1,
                   DOCUMENT_STATUS: CLAIM_DOC_STATUS.ISSUED_TO_VENDOR,
@@ -306,14 +329,292 @@ export class ClaimsService {
         const portalUrl =
             this.configService.get<string>('FRONTEND_URL') ||
             'http://localhost:8080/scm';
+        const poLabel = claim.ORDER_PONUM || 'MANUAL';
         await this.mailService.sendMail({
             to: vendorEmail,
-            subject: `[AMEC SCM] New Quality Claim Slip Issued: ${claim.MAIN_CSNUM} (PO ${claim.ORDER_PONUM})`,
+            subject: `[AMEC SCM] New Quality Claim Slip Issued: ${claim.MAIN_CSNUM} (PO ${poLabel})`,
             text:
-                `Dear Supplier,\n\nA Quality Claim Slip (${claim.MAIN_CSNUM}) has been issued for PO ${claim.ORDER_PONUM}.\n` +
+                `Dear Supplier,\n\nA Quality Claim Slip (${claim.MAIN_CSNUM}) has been issued for PO ${poLabel}.\n` +
                 `Please log in to the Mitsubishi Electric Supplier Portal to review the defect details and submit your response (Replacement or Debit Note):\n` +
                 `${portalUrl}/claim/order/detail/${claim.MAIN_CSID}\n\nAMEC Quality Control & Procurement`,
         });
+    }
+
+    /**
+     * Save DRAFT (1) or PENDING_APPROVAL (2) directly in SCM.CLAIM_MAIN / CLAIM_ITEM
+     * (Hidden from Vendor Portal until DOCUMENT_STATUS = 10)
+     */
+    async saveDraftClaim(
+        dto: PublishClaimDto & { documentStatus?: number },
+    ) {
+        let order: any = null;
+        if (dto.ordId) {
+            order = await this.claimsRepo.findOrderWithDetails(dto.ordId);
+            if (!order) {
+                throw new NotFoundException(`Order '${dto.ordId}' not found`);
+            }
+        }
+
+        const detailMap = new Map(
+            ((order?.details as any[]) || []).map((d: any) => [d.ORDD_ID, d]),
+        );
+
+        let existing: ClaimMain | null = null;
+        if (dto.mainCsId) {
+            existing = await this.claimsRepo.findByIdWithRelations(dto.mainCsId);
+        }
+        if (!existing && dto.wfFormKey) {
+            existing = await this.claimsRepo.findByWfFormKey(dto.wfFormKey);
+        }
+        if (!existing && dto.sclNo) {
+            existing = await this.claimsRepo.findBySclNo(dto.sclNo);
+        }
+
+        const targetDocStatus =
+            dto.documentStatus === CLAIM_DOC_STATUS.DRAFT
+                ? CLAIM_DOC_STATUS.DRAFT
+                : CLAIM_DOC_STATUS.PENDING_APPROVAL;
+
+        let totalClaimValue = 0;
+        const normalizedItems = dto.items.map((item, idx) => {
+            const poDetail = item.orddId ? detailMap.get(item.orddId) : null;
+            const hasExplicitPrice =
+                item.unitPrice !== undefined && item.unitPrice !== null;
+            const unitPrice = hasExplicitPrice
+                ? this.toNum(item.unitPrice)
+                : poDetail
+                  ? this.toNum(poDetail.ORDD_PRICE)
+                  : null;
+            const claimValue =
+                item.claimValue !== undefined && item.claimValue !== null
+                    ? this.toNum(item.claimValue)
+                    : unitPrice !== null
+                      ? this.toNum(item.rejectQty * unitPrice)
+                      : null;
+            totalClaimValue += claimValue ?? 0;
+
+            return {
+                ORDD_ID: item.orddId ?? null,
+                ORDD_LINE: item.lineNo ?? poDetail?.ORDD_LINE ?? idx + 1,
+                ORDD_ITEMCODE: item.itemCode ?? poDetail?.ORDD_ITEMCODE ?? null,
+                ORDD_ITEM:
+                    item.itemName ??
+                    item.itemCategory ??
+                    poDetail?.ORDD_ITEM ??
+                    null,
+                ORDD_DESCRIPTION:
+                    item.description ?? poDetail?.ORDD_DESCRIPTION ?? null,
+                ORDD_DRAWING: item.drawing ?? poDetail?.ORDD_DRAWING ?? null,
+                ORDD_QTY:
+                    item.orderedQty ??
+                    (poDetail ? this.toNum(poDetail.ORDD_QTY) : 0),
+                ORDD_UNIT: item.unit ?? poDetail?.ORDD_UNIT ?? null,
+                ORDD_PRICE: unitPrice,
+                ORDD_RECEIVED_QTY:
+                    item.receivedQty ??
+                    (poDetail ? this.toNum(poDetail.ORDD_RECEIVED_QTY) : 0),
+                ITEM_LINE: idx + 1,
+                ITEM_REJECT_QTY: this.toNum(item.rejectQty),
+                ITEM_CLAIMVALUE: claimValue,
+                ITEM_INVOICE: item.invoiceNo ?? null,
+                ITEM_TROUBLE: item.troubleCode ?? null,
+                ITEM_MODEL: item.modelCode ?? null,
+                ITEM_BUYERCOMMENT: item.defectDetail ?? null,
+                ITEM_STATUS: '1',
+                ITEM_DateDataModifyLast: new Date(),
+            };
+        });
+
+        const now = new Date();
+        const mainCsNum = existing?.MAIN_CSNUM || dto.sclNo;
+
+        const claimMainEntity = existing
+            ? Object.assign(existing, {
+                  ORDER_POID: order?.ORD_ID ?? null,
+                  ORDER_PONUM: dto.poNo || order?.ORD_PONO || null,
+                  ORDER_PODATE: order?.ORD_PODATE ?? null,
+                  ORDER_POCURRENCY: order?.ORD_CURRENCY ?? null,
+                  MAIN_CURRENCY: dto.currency || order?.ORD_CURRENCY || 'THB',
+                  MAIN_VALUE: this.toNum(totalClaimValue),
+                  VENDORCODE: dto.vendorCode || order?.VENDORCODE || null,
+                  VENDOR_ID: order?.VENDOR ?? existing.VENDOR_ID ?? null,
+                  ADDR: order?.ADDR ?? existing.ADDR ?? null,
+                  MAIN_AMECOPINION: dto.amecOpinion ?? existing.MAIN_AMECOPINION,
+                  MAIN_CONTENT: dto.content ?? existing.MAIN_CONTENT,
+                  MAIN_REMARK: dto.remark ?? existing.MAIN_REMARK,
+                  MAIN_LOCATION:
+                      dto.location ?? existing.MAIN_LOCATION ?? (!order ? 'AMEC' : null),
+                  MAIN_ISSUEDATE: dto.issueDate
+                      ? new Date(dto.issueDate)
+                      : existing.MAIN_ISSUEDATE || now,
+                  DOCUMENT_STATUS: targetDocStatus,
+                  MAIN_AMEC_STATUS: targetDocStatus,
+                  MAIN_LATEST_FLG: 1,
+                  WF_FORM_KEY: dto.wfFormKey ?? existing.WF_FORM_KEY,
+                  SCL_NO: dto.sclNo || existing.SCL_NO,
+                  MAIN_DATELASTUPDATE: now,
+              })
+            : this.claimsRepo.claimMainRepo.create({
+                  MAIN_CSNUM: mainCsNum,
+                  MAIN_REVISION: null,
+                  ORDER_POID: order?.ORD_ID ?? null,
+                  ORDER_PONUM: dto.poNo || order?.ORD_PONO || null,
+                  ORDER_PODATE: order?.ORD_PODATE ?? null,
+                  ORDER_POCURRENCY: order?.ORD_CURRENCY ?? null,
+                  MAIN_CURRENCY: dto.currency || order?.ORD_CURRENCY || 'THB',
+                  MAIN_VALUE: this.toNum(totalClaimValue),
+                  VENDORCODE: dto.vendorCode || order?.VENDORCODE || null,
+                  VENDOR_ID: order?.VENDOR ?? null,
+                  ADDR: order?.ADDR ?? null,
+                  MAIN_AMECOPINION: dto.amecOpinion ?? null,
+                  MAIN_CONTENT: dto.content ?? null,
+                  MAIN_REMARK: dto.remark ?? null,
+                  MAIN_LOCATION: dto.location ?? (!order ? 'AMEC' : null),
+                  MAIN_ISSUEDATE: dto.issueDate ? new Date(dto.issueDate) : now,
+                  MAIN_LATEST_FLG: 1,
+                  DOCUMENT_STATUS: targetDocStatus,
+                  MAIN_AMEC_STATUS: targetDocStatus,
+                  WF_FORM_KEY: dto.wfFormKey ?? null,
+                  SCL_NO: dto.sclNo,
+                  MAIN_DATELASTUPDATE: now,
+              });
+
+        const savedMain = await this.claimsRepo.claimMainRepo.save(claimMainEntity);
+        await this.claimsRepo.replaceItems(savedMain.MAIN_CSID, normalizedItems);
+
+        return this.getClaimDetail(savedMain.MAIN_CSID);
+    }
+
+    /**
+     * Buyer updates unitPrice on CLAIM_ITEM and recalculates MAIN_VALUE
+     */
+    async updateItemPricing(
+        mainCsId: number,
+        items: Array<{ itemId: number; unitPrice: number; currency?: string }>,
+    ) {
+        const claim = await this.claimsRepo.findByIdWithRelations(mainCsId);
+        if (!claim) {
+            throw new NotFoundException(`Claim '${mainCsId}' not found`);
+        }
+        if (
+            claim.DOCUMENT_STATUS !== CLAIM_DOC_STATUS.DRAFT &&
+            claim.DOCUMENT_STATUS !== CLAIM_DOC_STATUS.PENDING_APPROVAL
+        ) {
+            throw new BadRequestException(
+                `Cannot update pricing when claim is in status '${claim.DOCUMENT_STATUS}'`,
+            );
+        }
+
+        const priceMap = new Map(items.map((p) => [Number(p.itemId), p]));
+        let totalValue = 0;
+        let nextCurrency = claim.MAIN_CURRENCY;
+
+        for (const item of claim.items || []) {
+            const p = priceMap.get(Number(item.ITEM_ID));
+            if (p) {
+                const unitPrice = this.toNum(p.unitPrice);
+                item.ORDD_PRICE = unitPrice;
+                item.ITEM_CLAIMVALUE = this.toNum(
+                    this.toNum(item.ITEM_REJECT_QTY) * unitPrice,
+                );
+                item.ITEM_DateDataModifyLast = new Date();
+                if (p.currency) nextCurrency = p.currency;
+                await this.claimsRepo.claimItemRepo.save(item);
+            }
+            totalValue += this.toNum(item.ITEM_CLAIMVALUE);
+        }
+
+        claim.MAIN_VALUE = this.toNum(totalValue);
+        claim.MAIN_CURRENCY = nextCurrency;
+        claim.MAIN_DATELASTUPDATE = new Date();
+        await this.claimsRepo.claimMainRepo.save(claim);
+
+        return this.getClaimDetail(mainCsId);
+    }
+
+    /**
+     * Update internal claim status (RETURNED -> 1, REJECTED -> 15, CANCELLED -> 17)
+     */
+    async updateClaimStatus(
+        mainCsId: number,
+        action: 'RETURNED' | 'REJECTED' | 'CANCELLED',
+        remark?: string,
+    ) {
+        const claim = await this.claimsRepo.findByIdWithRelations(mainCsId);
+        if (!claim) {
+            throw new NotFoundException(`Claim '${mainCsId}' not found`);
+        }
+
+        const nextStatus =
+            action === 'RETURNED'
+                ? CLAIM_DOC_STATUS.DRAFT
+                : action === 'REJECTED'
+                  ? CLAIM_DOC_STATUS.REJECTED
+                  : CLAIM_DOC_STATUS.CANCELLED;
+
+        claim.DOCUMENT_STATUS = nextStatus;
+        claim.MAIN_AMEC_STATUS = nextStatus;
+        if (remark) {
+            claim.MAIN_REMARK = remark;
+        }
+        claim.MAIN_DATELASTUPDATE = new Date();
+        await this.claimsRepo.claimMainRepo.save(claim);
+
+        return this.getClaimDetail(mainCsId);
+    }
+
+    async searchInternalClaims(filter: {
+        status?: string;
+        poNo?: string;
+        ordId?: number;
+        keyword?: string;
+        page?: number;
+        limit?: number;
+    }) {
+        const { rows, pagination } =
+            await this.claimsRepo.searchInternal(filter);
+        const statuses = await this.claimsRepo.docStatusRepo.find();
+        const statusMap = new Map(
+            statuses.map((s) => [s.DOCST_ID, s.DOCST_DESCRIPTION]),
+        );
+        return {
+            data: rows.map((c) => this.formatClaimResponse(c, statusMap)),
+            pagination,
+        };
+    }
+
+    async getClaimByWfFormKey(wfFormKey: string) {
+        const claim = await this.claimsRepo.findByWfFormKey(wfFormKey);
+        if (!claim) return null;
+        const statuses = await this.claimsRepo.docStatusRepo.find();
+        const statusMap = new Map(
+            statuses.map((s) => [s.DOCST_ID, s.DOCST_DESCRIPTION]),
+        );
+        return this.formatClaimResponse(claim, statusMap);
+    }
+
+    async getClaimBySclNo(sclNo: string) {
+        const claim = await this.claimsRepo.findBySclNo(sclNo);
+        if (!claim) return null;
+        const statuses = await this.claimsRepo.docStatusRepo.find();
+        const statusMap = new Map(
+            statuses.map((s) => [s.DOCST_ID, s.DOCST_DESCRIPTION]),
+        );
+        return this.formatClaimResponse(claim, statusMap);
+    }
+
+    async getClaimsByOrderIds(ordIds: number[], openOnly = false) {
+        const claims = await this.claimsRepo.findByOrderIds(ordIds, openOnly);
+        const statuses = await this.claimsRepo.docStatusRepo.find();
+        const statusMap = new Map(
+            statuses.map((s) => [s.DOCST_ID, s.DOCST_DESCRIPTION]),
+        );
+        return claims.map((c) => this.formatClaimResponse(c, statusMap));
+    }
+
+    async countOpenClaims() {
+        const count = await this.claimsRepo.countOpenClaims();
+        return { count };
     }
 
     /**
@@ -388,13 +689,121 @@ export class ClaimsService {
     /**
      * Portal API: List claims for Vendor / Internal users
      */
-    async listPortalClaims(vendorId?: number | null, status?: number) {
-        const claims = await this.claimsRepo.findForVendor(vendorId, status);
+    async listPortalClaims(
+        vendorId?: number | null,
+        status?: number,
+        vendorCode?: string | null,
+    ) {
+        const claims = await this.claimsRepo.findForVendor(
+            vendorId,
+            status,
+            vendorCode,
+        );
         const statuses = await this.claimsRepo.docStatusRepo.find();
         const statusMap = new Map(
             statuses.map((s) => [s.DOCST_ID, s.DOCST_DESCRIPTION]),
         );
         return claims.map((c) => this.formatClaimResponse(c, statusMap));
+    }
+
+    /**
+     * Portal API: KPI summary for /claim page
+     */
+    async getPortalSummary(
+        vendorId?: number | null,
+        vendorCode?: string | null,
+    ) {
+        const claims = await this.claimsRepo.findForVendor(
+            vendorId,
+            undefined,
+            vendorCode,
+        );
+        let qcAssigned = 0;
+        let submitted8d = 0;
+        let closed = 0;
+        for (const c of claims) {
+            const st = Number(c.DOCUMENT_STATUS);
+            if (st === CLAIM_DOC_STATUS.ISSUED_TO_VENDOR) {
+                qcAssigned++;
+            } else if (
+                st === CLAIM_DOC_STATUS.VENDOR_ACCEPTED ||
+                st === CLAIM_DOC_STATUS.VENDOR_REJECTED
+            ) {
+                submitted8d++;
+            } else if (
+                st === CLAIM_DOC_STATUS.CLOSED_REPLACEMENT ||
+                st === CLAIM_DOC_STATUS.CLOSED_DEBIT_NOTE
+            ) {
+                closed++;
+            }
+        }
+        return {
+            total: claims.length,
+            qcAssigned,
+            vendorAcknowledged: submitted8d,
+            submitted8d,
+            closed,
+        };
+    }
+
+    /**
+     * Portal API: Search claims for /claim DataTable
+     */
+    async searchPortalClaims(filter: {
+        vendorId?: number | null;
+        vendorCode?: string | null;
+        statusTab?: string;
+        keyword?: string;
+        trouble?: string;
+        page?: number;
+        limit?: number;
+    }) {
+        const { rows, pagination } =
+            await this.claimsRepo.searchForPortal(filter);
+        const statuses = await this.claimsRepo.docStatusRepo.find();
+        const statusMap = new Map(
+            statuses.map((s) => [s.DOCST_ID, s.DOCST_DESCRIPTION]),
+        );
+        return {
+            data: rows.map((c) => this.formatClaimResponse(c, statusMap)),
+            pagination,
+        };
+    }
+
+    /**
+     * Portal API: Detail with vendor IDOR & visibility guard
+     */
+    async getPortalClaimDetail(
+        mainCsId: number,
+        vendorId?: number | null,
+        vendorCode?: string | null,
+    ) {
+        const claim = await this.claimsRepo.findByIdWithRelations(mainCsId);
+        if (!claim) {
+            throw new NotFoundException(`Claim '${mainCsId}' not found`);
+        }
+        const isVendorScope = Boolean(vendorId || vendorCode);
+        if (isVendorScope) {
+            if (claim.DOCUMENT_STATUS < CLAIM_DOC_STATUS.ISSUED_TO_VENDOR) {
+                throw new NotFoundException(`Claim '${mainCsId}' not found`);
+            }
+            const ownsById = Boolean(
+                vendorId && claim.VENDOR_ID && claim.VENDOR_ID === vendorId,
+            );
+            const ownsByCode = Boolean(
+                vendorCode &&
+                    claim.VENDORCODE &&
+                    claim.VENDORCODE.toUpperCase() === vendorCode.toUpperCase(),
+            );
+            if (!ownsById && !ownsByCode) {
+                throw new NotFoundException(`Claim '${mainCsId}' not found`);
+            }
+        }
+        const statuses = await this.claimsRepo.docStatusRepo.find();
+        const statusMap = new Map(
+            statuses.map((s) => [s.DOCST_ID, s.DOCST_DESCRIPTION]),
+        );
+        return this.formatClaimResponse(claim, statusMap);
     }
 
     /**
@@ -405,16 +814,28 @@ export class ClaimsService {
         mainCsId: number,
         dto: VendorRespondClaimDto,
         vendorId?: number | null,
+        vendorCode?: string | null,
     ) {
         const claim = await this.claimsRepo.findByIdWithRelations(mainCsId);
         if (!claim) {
             throw new NotFoundException(`Claim '${mainCsId}' not found`);
         }
 
-        if (vendorId && claim.VENDOR_ID && claim.VENDOR_ID !== vendorId) {
-            throw new BadRequestException(
-                'You do not have permission to respond to this claim',
+        const isVendorScope = Boolean(vendorId || vendorCode);
+        if (isVendorScope) {
+            const ownsById = Boolean(
+                vendorId && claim.VENDOR_ID && claim.VENDOR_ID === vendorId,
             );
+            const ownsByCode = Boolean(
+                vendorCode &&
+                    claim.VENDORCODE &&
+                    claim.VENDORCODE.toUpperCase() === vendorCode.toUpperCase(),
+            );
+            if (!ownsById && !ownsByCode) {
+                throw new BadRequestException(
+                    'You do not have permission to respond to this claim',
+                );
+            }
         }
 
         const supplierStatus =

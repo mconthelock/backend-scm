@@ -18,6 +18,7 @@ import type { Request, Response } from 'express';
 import { OrdersService } from './orders.service.js';
 import { PoApprovalService } from './po-approval.service.js';
 import { CurrentUser } from '../auth/decorators/current-user.decorator.js';
+import { Roles, UserRole } from '../auth/decorators/roles.decorator.js';
 import { Users } from '../entities/table/users.entity.js';
 import {
     paginatedResponse,
@@ -30,25 +31,24 @@ import {
 
 import { SearchOrdersDto } from './dto/search-orders.dto.js';
 import { QueryOrderDto } from './dto/query-order.dto.js';
+import { QueryAsnDto } from './dto/query-asn.dto.js';
 import { AcknowledgeOrderDto } from './dto/acknowledge-order.dto.js';
+import { BulkAcknowledgeOrdersDto } from './dto/bulk-acknowledge-orders.dto.js';
 import { CreateShipmentScheduleDto } from './dto/create-shipment-schedule.dto.js';
 import { UpdateShipmentScheduleDto } from './dto/update-shipment-schedule.dto.js';
 import { CreateAsnDto } from './dto/create-asn.dto.js';
 import { DockReceiveAsnDto } from './dto/dock-receive-asn.dto.js';
 
 function getClientIp(req: Request): string {
-    const forwarded = req.headers['x-forwarded-for'];
-    if (typeof forwarded === 'string') {
-        return forwarded.split(',')[0].trim();
-    }
-    if (Array.isArray(forwarded) && forwarded[0]) {
-        return forwarded[0].trim();
-    }
-    return req.socket?.remoteAddress || '127.0.0.1';
+    return req.ip || req.socket?.remoteAddress || '127.0.0.1';
 }
 
 function getSessionId(req: Request): string {
-    return (req.headers['x-session-id'] as string) || '#SESS-DEFAULT';
+    return (req as Request & { sessionId?: string }).sessionId || '#SESS-SERVER';
+}
+
+function sanitizeHeaderFilename(value: string): string {
+    return value.replace(/[^a-zA-Z0-9._-]/g, '_');
 }
 
 @Controller({
@@ -66,15 +66,27 @@ export class OrdersController {
      * GET /orders
      */
     @Get()
-    async findAll(@Query() query: QueryOrderDto) {
-        const { data, pagination } = await this.ordersService.findAll(query);
+    async findAll(
+        @Query() query: QueryOrderDto,
+        @CurrentUser() user: Users,
+    ) {
+        const { data, pagination } = await this.ordersService.findAll(
+            query,
+            user,
+        );
         return paginatedResponse(data, pagination);
     }
 
     @Post('search')
     @HttpCode(HttpStatus.OK)
-    async search(@Body() query: SearchOrdersDto) {
-        const { data, pagination } = await this.ordersService.search(query);
+    async search(
+        @Body() query: SearchOrdersDto,
+        @CurrentUser() user: Users,
+    ) {
+        const { data, pagination } = await this.ordersService.search(
+            query,
+            user,
+        );
         return paginatedResponse(data, pagination);
     }
 
@@ -83,9 +95,29 @@ export class OrdersController {
      * GET /orders/kpis
      */
     @Get('kpis')
-    async getKpis() {
-        const data = await this.ordersService.getKpis();
+    async getKpis(@CurrentUser() user: Users) {
+        const data = await this.ordersService.getKpis(user);
         return successResponse(data);
+    }
+
+    /**
+     * 05B. Supplier กดยืนยันหลาย PO พร้อมกัน (Bulk Acknowledge)
+     * POST /orders/bulk-acknowledge
+     */
+    @Post('bulk-acknowledge')
+    @HttpCode(HttpStatus.OK)
+    async bulkAcknowledge(
+        @Body() dto: BulkAcknowledgeOrdersDto,
+        @CurrentUser() user: Users,
+        @Req() req: Request,
+    ) {
+        const data = await this.ordersService.bulkAcknowledgeOrders(
+            dto,
+            user,
+            getClientIp(req),
+            getSessionId(req),
+        );
+        return successResponse(data, 'Bulk acknowledge processed');
     }
 
     /**
@@ -93,8 +125,11 @@ export class OrdersController {
      * GET /orders/items/:itemId/shipments
      */
     @Get('items/:itemId/shipments')
-    async getShipmentsByItem(@Param('itemId') itemId: string) {
-        const data = await this.ordersService.getShipmentsByItem(+itemId);
+    async getShipmentsByItem(
+        @Param('itemId') itemId: string,
+        @CurrentUser() user: Users,
+    ) {
+        const data = await this.ordersService.getShipmentsByItem(+itemId, user);
         return successResponse(data);
     }
 
@@ -107,10 +142,12 @@ export class OrdersController {
     async createShipmentSchedule(
         @Param('itemId') itemId: string,
         @Body() dto: CreateShipmentScheduleDto,
+        @CurrentUser() user: Users,
     ) {
         const data = await this.ordersService.createShipmentSchedule(
             +itemId,
             dto,
+            user,
         );
         return successResponse(
             data,
@@ -127,10 +164,12 @@ export class OrdersController {
     async updateShipmentSchedule(
         @Param('scheduleId') scheduleId: string,
         @Body() dto: UpdateShipmentScheduleDto,
+        @CurrentUser() user: Users,
     ) {
         const data = await this.ordersService.updateShipmentSchedule(
             +scheduleId,
             dto,
+            user,
         );
         return successResponse(data, 'Shipment schedule updated successfully');
     }
@@ -140,10 +179,31 @@ export class OrdersController {
      * DELETE /orders/shipments/:scheduleId
      */
     @Delete('shipments/:scheduleId')
-    async deleteShipmentSchedule(@Param('scheduleId') scheduleId: string) {
-        const result =
-            await this.ordersService.deleteShipmentSchedule(+scheduleId);
+    async deleteShipmentSchedule(
+        @Param('scheduleId') scheduleId: string,
+        @CurrentUser() user: Users,
+    ) {
+        const result = await this.ordersService.deleteShipmentSchedule(
+            +scheduleId,
+            user,
+        );
         return successResponse(null, result.message);
+    }
+
+    /**
+     * 10A. ดึงรายการใบ ASN ทั้งหมด (Pagination, Filter, Vendor Scoping)
+     * GET /orders/asns
+     */
+    @Get('asns')
+    async listAsns(
+        @Query() query: QueryAsnDto,
+        @CurrentUser() user: Users,
+    ) {
+        const { data, pagination } = await this.ordersService.listAsns(
+            query,
+            user,
+        );
+        return paginatedResponse(data, pagination);
     }
 
     /**
@@ -177,8 +237,11 @@ export class OrdersController {
      * GET /orders/asns/:asnNo
      */
     @Get('asns/:asnNo')
-    async getAsn(@Param('asnNo') asnNo: string) {
-        const data = await this.ordersService.getAsn(asnNo);
+    async getAsn(
+        @Param('asnNo') asnNo: string,
+        @CurrentUser() user: Users,
+    ) {
+        const data = await this.ordersService.getAsn(asnNo, user);
         return successResponse(data);
     }
 
@@ -189,13 +252,20 @@ export class OrdersController {
     @Get('asns/:asnNo/delivery-slip')
     async getAsnDeliverySlip(
         @Param('asnNo') asnNo: string,
+        @CurrentUser() user: Users,
+        @Req() req: Request,
         @Res() res: Response,
     ) {
-        const buffer = await this.ordersService.getAsnDeliverySlip(asnNo);
+        const buffer = await this.ordersService.getAsnDeliverySlip(
+            asnNo,
+            user,
+            getClientIp(req),
+            getSessionId(req),
+        );
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader(
             'Content-Disposition',
-            `attachment; filename="DeliverySlip_${asnNo}.pdf"`,
+            `attachment; filename="DeliverySlip_${sanitizeHeaderFilename(asnNo)}.pdf"`,
         );
         res.send(buffer);
     }
@@ -204,6 +274,7 @@ export class OrdersController {
      * 13. สแกนบาร์โค้ดตรวจรับสินค้าหน้า Dock Gate B และบันทึกผลตรวจสอบ QA (Atomic Transaction)
      * PATCH /orders/asns/:asnNo/dock-receive
      */
+    @Roles(UserRole.INTERNAL)
     @Patch('asns/:asnNo/dock-receive')
     @UseTransaction('dbConnection')
     @UseForceTransaction()
@@ -228,8 +299,8 @@ export class OrdersController {
      * GET /orders/:id
      */
     @Get(':id')
-    async findOne(@Param('id') id: string) {
-        const data = await this.ordersService.findOne(id);
+    async findOne(@Param('id') id: string, @CurrentUser() user: Users) {
+        const data = await this.ordersService.findOne(id, user);
         return successResponse(data);
     }
 
@@ -279,6 +350,7 @@ export class OrdersController {
      * Post-Approval Revise: Clone PO ที่ Approved แล้วเป็น ORD_ID ใหม่ (DOCREV + 1) และสร้าง Webform ใบใหม่
      * POST /orders/:id/revise
      */
+    @Roles(UserRole.INTERNAL)
     @Post(':id/revise')
     @HttpCode(HttpStatus.CREATED)
     @UseTransaction('dbConnection')
@@ -303,8 +375,8 @@ export class OrdersController {
      * GET /orders/:id/audit-logs
      */
     @Get(':id/audit-logs')
-    async getAuditLogs(@Param('id') id: string) {
-        const { data } = await this.ordersService.getAuditLogs(id);
+    async getAuditLogs(@Param('id') id: string, @CurrentUser() user: Users) {
+        const { data } = await this.ordersService.getAuditLogs(id, user);
         return successResponse(data);
     }
 
@@ -313,27 +385,86 @@ export class OrdersController {
      * GET /orders/:id/audit-logs/export
      */
     @Get(':id/audit-logs/export')
-    async exportAuditLogsCsv(@Param('id') id: string, @Res() res: Response) {
-        const csvData = await this.ordersService.exportAuditLogsCsv(id);
+    async exportAuditLogsCsv(
+        @Param('id') id: string,
+        @CurrentUser() user: Users,
+        @Req() req: Request,
+        @Res() res: Response,
+    ) {
+        const csvData = await this.ordersService.exportAuditLogsCsv(
+            id,
+            user,
+            getClientIp(req),
+            getSessionId(req),
+        );
         res.setHeader('Content-Type', 'text/csv; charset=utf-8');
         res.setHeader(
             'Content-Disposition',
-            `attachment; filename="Audit_PO_${id}.csv"`,
+            `attachment; filename="Audit_PO_${sanitizeHeaderFilename(id)}.csv"`,
         );
         res.send(csvData);
     }
 
     /**
-     * 16. ดาวน์โหลดใบสั่งซื้อฉบับทางการเป็นไฟล์ PDF
+     * 18. ดึงรายการไฟล์แนบของ PO และลิงก์ดาวน์โหลด PO_[No]_Bundle.zip
+     * GET /orders/:id/attachments
+     */
+    @Get(':id/attachments')
+    async getAttachments(
+        @Param('id') id: string,
+        @CurrentUser() user: Users,
+    ) {
+        const data = await this.ordersService.getAttachments(id, user);
+        return successResponse(data);
+    }
+
+    /**
+     * 19. ดาวน์โหลดแพ็กเกจไฟล์แนบ PO_[No]_Bundle.zip (พร้อม Audit Log)
+     * GET /orders/:id/attachments/bundle
+     */
+    @Get(':id/attachments/bundle')
+    async downloadAttachmentsBundle(
+        @Param('id') id: string,
+        @CurrentUser() user: Users,
+        @Req() req: Request,
+        @Res() res: Response,
+    ) {
+        const { buffer, fileName } =
+            await this.ordersService.downloadAttachmentsBundle(
+                id,
+                user,
+                getClientIp(req),
+                getSessionId(req),
+            );
+        res.setHeader('Content-Type', 'application/zip');
+        res.setHeader(
+            'Content-Disposition',
+            `attachment; filename="${sanitizeHeaderFilename(fileName)}"`,
+        );
+        res.send(buffer);
+    }
+
+    /**
+     * 16. ดาวน์โหลดใบสั่งซื้อฉบับทางการเป็นไฟล์ PDF (พร้อม Audit Log)
      * GET /orders/:id/export/pdf
      */
     @Get(':id/export/pdf')
-    async exportPoPdf(@Param('id') id: string, @Res() res: Response) {
-        const buffer = await this.ordersService.exportPoPdf(id);
+    async exportPoPdf(
+        @Param('id') id: string,
+        @CurrentUser() user: Users,
+        @Req() req: Request,
+        @Res() res: Response,
+    ) {
+        const { buffer, fileName } = await this.ordersService.exportPoPdf(
+            id,
+            user,
+            getClientIp(req),
+            getSessionId(req),
+        );
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader(
             'Content-Disposition',
-            `attachment; filename="PO_${id}.pdf"`,
+            `attachment; filename="${sanitizeHeaderFilename(fileName)}"`,
         );
         res.send(buffer);
     }
@@ -343,8 +474,17 @@ export class OrdersController {
      * GET /orders/:id/export/edi
      */
     @Get(':id/export/edi')
-    async exportPoEdi(@Param('id') id: string) {
-        const data = await this.ordersService.exportPoEdi(id);
+    async exportPoEdi(
+        @Param('id') id: string,
+        @CurrentUser() user: Users,
+        @Req() req: Request,
+    ) {
+        const data = await this.ordersService.exportPoEdi(
+            id,
+            user,
+            getClientIp(req),
+            getSessionId(req),
+        );
         return successResponse(data);
     }
 }

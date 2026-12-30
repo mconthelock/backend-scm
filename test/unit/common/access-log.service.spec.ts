@@ -44,12 +44,14 @@ describe('AccessLogService', () => {
         expect(service).toBeDefined();
     });
 
-    it('should log successfully with request object', async () => {
+    it('should log successfully using server-resolved req.ip and req.sessionId (ignoring spoofed headers)', async () => {
         const mockReq = {
+            ip: '10.0.0.5',
+            sessionId: 'server-session-uuid',
             headers: {
                 'user-agent': 'Mozilla/5.0 TestBrowser',
                 'x-forwarded-for': '203.0.113.195, 10.0.0.1',
-                'x-session-id': 'session-xyz',
+                'x-session-id': 'spoofed-session-xyz',
                 'x-request-id': 'req-12345',
                 host: 'scm.amec.co.th',
             },
@@ -71,9 +73,9 @@ describe('AccessLogService', () => {
             expect.objectContaining({
                 LOG_PROGRAM: 'LOGIN',
                 LOG_USER: 'admin',
-                LOG_IP: '203.0.113.195',
+                LOG_IP: '10.0.0.5',
                 LOG_USER_AGENT: 'Mozilla/5.0 TestBrowser',
-                LOG_SESSION_ID: 'session-xyz',
+                LOG_SESSION_ID: 'server-session-uuid',
                 LOG_REQUEST_ID: 'req-12345',
                 LOG_METHOD: 'POST',
                 LOG_PATH: '/api/v1/auth/login',

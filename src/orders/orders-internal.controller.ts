@@ -27,6 +27,7 @@ import { OrdersService } from './orders.service.js';
 import { PoApprovalService } from './po-approval.service.js';
 import { PoApprovalRuleService } from './po-approval-rule.service.js';
 import { PoFulfillmentService } from './po-fulfillment.service.js';
+import { OrdersCsvImportService } from './orders-csv-import.service.js';
 import { ImportOrderDto } from './dto/import-order.dto.js';
 import { CreateOrdersFromPrDto } from './dto/create-orders-from-pr.dto.js';
 import { UpdateOrderDraftDto } from './dto/update-order-draft.dto.js';
@@ -35,6 +36,10 @@ import { ReceiveSyncOrderDto } from './dto/receive-sync-order.dto.js';
 import { CloseOrderDto } from './dto/close-order.dto.js';
 import { ReopenOrderDto } from './dto/reopen-order.dto.js';
 import { DebitNoteAdjustOrderDto } from './dto/debit-note-adjust-order.dto.js';
+
+function sanitizeHeaderFilename(value: string): string {
+    return value.replace(/[^a-zA-Z0-9._-]/g, '_');
+}
 
 @Public()
 @UseGuards(InternalApiKeyGuard)
@@ -48,6 +53,7 @@ export class OrdersInternalController {
         private readonly poApprovalService: PoApprovalService,
         private readonly ruleService: PoApprovalRuleService,
         private readonly poFulfillmentService: PoFulfillmentService,
+        private readonly ordersCsvImportService: OrdersCsvImportService,
     ) {}
 
     /**
@@ -106,7 +112,7 @@ export class OrdersInternalController {
         res.setHeader('Content-Type', 'text/csv; charset=utf-8');
         res.setHeader(
             'Content-Disposition',
-            `attachment; filename="Audit_PO_${id}.csv"`,
+            `attachment; filename="Audit_PO_${sanitizeHeaderFilename(id)}.csv"`,
         );
         res.send(csvData);
     }
@@ -120,7 +126,7 @@ export class OrdersInternalController {
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader(
             'Content-Disposition',
-            `attachment; filename="PO_${id}.pdf"`,
+            `attachment; filename="PO_${sanitizeHeaderFilename(id)}.pdf"`,
         );
         res.send(buffer);
     }
@@ -189,6 +195,18 @@ export class OrdersInternalController {
             'Order imported successfully',
             HttpStatus.CREATED,
         );
+    }
+
+    /**
+     * Trigger Job อ่านไฟล์ PO CSV จากโฟลเดอร์ต้นทาง (SCM_TASK_PO_DIR) แบบ Manual
+     */
+    @Post('import-csv/run')
+    @HttpCode(HttpStatus.OK)
+    async runCsvImportJob(@Body() body?: { dir?: string }) {
+        const data = await this.ordersCsvImportService.processDirectory(
+            body?.dir,
+        );
+        return successResponse(data, 'CSV import job executed');
     }
 
     /**

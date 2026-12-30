@@ -9,11 +9,22 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
 export interface SendMailOptions {
-    to: string;
+    to: string | string[];
+    cc?: string | string[];
+    bcc?: string | string[];
     subject: string;
     text?: string;
     html?: string;
     attachments?: NodemailerSendMailOptions['attachments'];
+}
+
+function escapeHtml(value: string): string {
+    return value
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
 }
 
 @Injectable()
@@ -52,8 +63,9 @@ export class MailService {
         let content = await fs.readFile(filePath, 'utf-8');
 
         for (const [key, value] of Object.entries(variables)) {
+            const safeValue = escapeHtml(value ?? '');
             const regex = new RegExp(`{{${key}}}`, 'g');
-            content = content.replace(regex, value ?? '');
+            content = content.replace(regex, () => safeValue);
         }
 
         return content;
@@ -68,15 +80,23 @@ export class MailService {
             await this.transporter.sendMail({
                 from,
                 to: options.to,
+                cc: options.cc,
+                bcc: options.bcc,
                 subject: options.subject,
                 text: options.text,
                 html: options.html,
                 attachments: options.attachments,
             });
-            this.logger.log(`Email sent successfully to ${options.to}`);
+            const recipients = Array.isArray(options.to)
+                ? options.to.join(', ')
+                : options.to;
+            this.logger.log(`Email sent successfully to ${recipients}`);
         } catch (error) {
+            const recipients = Array.isArray(options.to)
+                ? options.to.join(', ')
+                : options.to;
             this.logger.error(
-                `Failed to send email to ${options.to}: ${(error as Error).message}`,
+                `Failed to send email to ${recipients}: ${(error as Error).message}`,
                 (error as Error).stack,
             );
         }
@@ -121,7 +141,7 @@ export class MailService {
             this.logger.warn(
                 `Template render fallback: ${(err as Error).message}`,
             );
-            html = `<p>สวัสดีคุณ ${username}</p><p>ลิงก์รีเซ็ตรหัสผ่าน: <a href="${resetLink}">${resetLink}</a></p>`;
+            html = `<p>สวัสดีคุณ ${escapeHtml(username)}</p><p>ลิงก์รีเซ็ตรหัสผ่าน: <a href="${escapeHtml(resetLink)}">${escapeHtml(resetLink)}</a></p>`;
         }
 
         const logoPath = join(this.assetsDir, 'mitsubishi-logo.png');
@@ -185,10 +205,10 @@ export class MailService {
                 `Welcome template render fallback: ${(err as Error).message}`,
             );
             html =
-                `<p>เรียนคุณ ${params.recipientName}</p>` +
-                `<p>บัญชีผู้ใช้งานของคุณ (${params.username}) สำหรับคู่ค้า ${params.vendorName} (${params.vendorCode}) ถูกสร้างเรียบร้อยแล้ว</p>` +
-                `<p>ตั้งรหัสผ่านครั้งแรก: <a href="${setupLink}">${setupLink}</a> (หมดอายุใน ${expiresIn})</p>` +
-                `<p>หากลิงก์หมดอายุ สามารถขอลิงก์ใหม่ได้ที่ <a href="${forgotPasswordLink}">${forgotPasswordLink}</a></p>`;
+                `<p>เรียนคุณ ${escapeHtml(params.recipientName)}</p>` +
+                `<p>บัญชีผู้ใช้งานของคุณ (${escapeHtml(params.username)}) สำหรับคู่ค้า ${escapeHtml(params.vendorName)} (${escapeHtml(params.vendorCode)}) ถูกสร้างเรียบร้อยแล้ว</p>` +
+                `<p>ตั้งรหัสผ่านครั้งแรก: <a href="${escapeHtml(setupLink)}">${escapeHtml(setupLink)}</a> (หมดอายุใน ${escapeHtml(expiresIn)})</p>` +
+                `<p>หากลิงก์หมดอายุ สามารถขอลิงก์ใหม่ได้ที่ <a href="${escapeHtml(forgotPasswordLink)}">${escapeHtml(forgotPasswordLink)}</a></p>`;
         }
 
         const logoPath = join(this.assetsDir, 'mitsubishi-logo.png');

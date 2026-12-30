@@ -1,20 +1,25 @@
 import {
     BadRequestException,
+    ForbiddenException,
     Injectable,
     NotFoundException,
 } from '@nestjs/common';
 import * as crypto from 'crypto';
 import { OrdersRepository } from './orders.repository.js';
 import { QueryOrderDto } from './dto/query-order.dto.js';
+import { QueryAsnDto } from './dto/query-asn.dto.js';
 import { AcknowledgeOrderDto } from './dto/acknowledge-order.dto.js';
+import { BulkAcknowledgeOrdersDto } from './dto/bulk-acknowledge-orders.dto.js';
 import { CreateShipmentScheduleDto } from './dto/create-shipment-schedule.dto.js';
 import { UpdateShipmentScheduleDto } from './dto/update-shipment-schedule.dto.js';
 import { CreateAsnDto } from './dto/create-asn.dto.js';
 import { DockReceiveAsnDto } from './dto/dock-receive-asn.dto.js';
 import {
+    OrderStatus,
     OrderStatusCodeMap,
     OrderStatusNameMap,
 } from './dto/order-status.enum.js';
+import { Orders } from '../entities/table/orders.entity.js';
 import { Users } from '../entities/table/users.entity.js';
 import {
     formatOrderList,
@@ -23,12 +28,64 @@ import {
     generateEdi850,
     generatePurchaseOrderPdf,
 } from './orders.helper.js';
+import { generateZipArchive } from '../common/helpers/export.helper.js';
+import {
+    isVendorUser,
+    resolveVendorScope as resolveSharedVendorScope,
+} from '../common/helpers/vendor-scope.helper.js';
 import { SearchOrdersDto } from './dto/search-orders.dto.js';
 import { applyDynamicFilters } from '../common/helpers/query.helper.js';
+
+const ORDER_FILTERABLE_FIELDS: readonly string[] = [
+    'ORD_ID',
+    'ORD_PONO',
+    'ORD_REVISION',
+    'ORD_DOCREV',
+    'ORD_TYPE',
+    'ORD_PODATE',
+    'ORD_REFNO',
+    'ORD_SHIPTO',
+    'ORD_SHIPBY',
+    'ORD_CURRENCY',
+    'ORD_PAYMENT',
+    'ORD_TRADE',
+    'VENDORCODE',
+    'VENDOR',
+    'ADDR',
+    'BUYERCODE',
+    'BUYER',
+    'ORD_AMOUNT',
+    'ORD_STATUS',
+    'ORD_BUYERCOMMENT',
+    'ORD_VENDORCOMMENT',
+    'ORD_CLOSED',
+    'ORD_LATEST',
+    'ORD_LASTUPDATE',
+];
 
 @Injectable()
 export class OrdersService {
     constructor(private readonly ordersRepo: OrdersRepository) {}
+
+    private resolveVendorScope(currentUser?: Users | null): number | null {
+        return resolveSharedVendorScope(currentUser);
+    }
+
+    private assertOrderVendorAccess(
+        order: Orders,
+        currentUser?: Users | null,
+    ): void {
+        const vendorId = this.resolveVendorScope(currentUser);
+        if (vendorId !== null && Number(order.VENDOR) !== vendorId) {
+            throw new ForbiddenException(
+                'คุณไม่มีสิทธิ์เข้าถึงคำสั่งซื้อของบริษัทอื่น',
+            );
+        }
+    }
+
+    private sanitizeFilePart(value: string): string {
+        return value.replace(/[^a-zA-Z0-9._-]/g, '_');
+    }
 
     async searchForInternal(query: Record<string, any> = {}) {
         const page = query.page && Number(query.page) > 0 ? Number(query.page) : 1;
@@ -219,21 +276,37 @@ export class OrdersService {
         };
     }
 
-    async search(query: SearchOrdersDto) {
+    async search(query: SearchOrdersDto, currentUser?: Users) {
         const { page: rawPage, limit: rawLimit, ...rawFilters } = query;
         const page = rawPage && rawPage > 0 ? Number(rawPage) : 1;
         const limit = rawLimit && rawLimit > 0 ? Number(rawLimit) : 10;
         const skip = (page - 1) * limit;
+        const vendorId = this.resolveVendorScope(currentUser);
 
         const filters = Object.fromEntries(
-            Object.entries(rawFilters).filter(([, v]) => v !== undefined),
+            Object.entries(rawFilters).filter(([key, v]) => {
+                if (v === undefined) return false;
+                // ป้องกัน IDOR: ห้ามเชื่อ VENDOR / VENDORCODE ที่ส่งมาจาก client เมื่อเป็นบัญชี Vendor
+                if (
+                    vendorId !== null &&
+                    (key === 'VENDOR' || key === 'VENDORCODE')
+                ) {
+                    return false;
+                }
+                return true;
+            }),
         );
 
         const qb = this.ordersRepo.ordersRepo
             .createQueryBuilder('ord')
             .leftJoinAndSelect('ord.details', 'details')
             .where('ord.ORD_LATEST = :latest', { latest: 1 });
-        await applyDynamicFilters(qb, filters, 'ord');
+
+        if (vendorId !== null) {
+            qb.andWhere('ord.VENDOR = :vendorId', { vendorId });
+        }
+
+        await applyDynamicFilters(qb, filters, 'ord', ORDER_FILTERABLE_FIELDS);
 
         qb.orderBy('ord.ORD_PODATE', 'DESC').skip(skip).take(limit);
 
@@ -252,15 +325,20 @@ export class OrdersService {
     /**
      * 01. ดึงรายการ PO ทั้งหมด พร้อม Pagination, Sorting และ Multi-filter
      */
-    async findAll(query: QueryOrderDto) {
+    async findAll(query: QueryOrderDto, currentUser?: Users) {
         const page = query.page && query.page > 0 ? Number(query.page) : 1;
         const limit = query.limit && query.limit > 0 ? Number(query.limit) : 10;
         const skip = (page - 1) * limit;
+        const vendorId = this.resolveVendorScope(currentUser);
 
         const qb = this.ordersRepo.ordersRepo
             .createQueryBuilder('order')
             .leftJoinAndSelect('order.details', 'details')
             .where('order.ORD_LATEST = :latest', { latest: 1 });
+
+        if (vendorId !== null) {
+            qb.andWhere('order.VENDOR = :vendorId', { vendorId });
+        }
 
         if (query.search) {
             const kw = `%${query.search.trim()}%`;
@@ -315,36 +393,26 @@ export class OrdersService {
     /**
      * 02. ดึงสรุปตัวเลขสถิติ KPI (Quick Metric Cards)
      */
-    async getKpis() {
+    async getKpis(currentUser?: Users) {
         const repo = this.ordersRepo.ordersRepo;
+        const vendorId = this.resolveVendorScope(currentUser);
 
-        const [pendingAcknowledgment, inProduction, pendingAsnDispatch] =
-            await Promise.all([
-                // Pending Ack: สถานะ 1 (ISSUED) หรือ 2 (READ)
-                repo
-                    .createQueryBuilder('o')
-                    .where('o.ORD_LATEST = :latest AND o.ORD_STATUS IN (:...statuses)', {
-                        latest: 1,
-                        statuses: [1, 2],
-                    })
-                    .getCount(),
-                // In Production: สถานะ 3 (ACKNOWLEDGED) หรือ 4 (PARTIAL_SHIPPED)
-                repo
-                    .createQueryBuilder('o')
-                    .where('o.ORD_LATEST = :latest AND o.ORD_STATUS IN (:...statuses)', {
-                        latest: 1,
-                        statuses: [3, 4],
-                    })
-                    .getCount(),
-                // Pending ASN Dispatch: กำหนดส่งภายใน 3 วัน หรือมีงวดที่รอส่ง
-                this.ordersRepo.scheduleRepo
-                    .createQueryBuilder('s')
-                    .where("s.STATUS = 'SCHEDULED' AND s.ASN_NO IS NULL")
-                    .getCount(),
-            ]);
-
-        // Urgent Action: คำสั่งซื้อที่ใกล้ครบกำหนดส่งหรือรอ Acknowledge เกินกำหนด
-        const urgentCount = await repo
+        const pendingAckQb = repo
+            .createQueryBuilder('o')
+            .where('o.ORD_LATEST = :latest AND o.ORD_STATUS IN (:...statuses)', {
+                latest: 1,
+                statuses: [1, 2],
+            });
+        const inProdQb = repo
+            .createQueryBuilder('o')
+            .where('o.ORD_LATEST = :latest AND o.ORD_STATUS IN (:...statuses)', {
+                latest: 1,
+                statuses: [3, 4],
+            });
+        const pendingAsnQb = this.ordersRepo.scheduleRepo
+            .createQueryBuilder('s')
+            .where("s.STATUS = 'SCHEDULED' AND s.ASN_NO IS NULL");
+        const urgentQb = repo
             .createQueryBuilder('o')
             .where('o.ORD_LATEST = :latest AND o.ORD_STATUS IN (:...statuses)', {
                 latest: 1,
@@ -352,8 +420,29 @@ export class OrdersService {
             })
             .andWhere('o.ORD_PODATE < :yesterday', {
                 yesterday: new Date(Date.now() - 24 * 60 * 60 * 1000),
-            })
-            .getCount();
+            });
+
+        if (vendorId !== null) {
+            pendingAckQb.andWhere('o.VENDOR = :vendorId', { vendorId });
+            inProdQb.andWhere('o.VENDOR = :vendorId', { vendorId });
+            pendingAsnQb
+                .innerJoin('s.orderDetail', 'd')
+                .innerJoin('d.order', 'o')
+                .andWhere('o.VENDOR = :vendorId', { vendorId });
+            urgentQb.andWhere('o.VENDOR = :vendorId', { vendorId });
+        }
+
+        const [
+            pendingAcknowledgment,
+            inProduction,
+            pendingAsnDispatch,
+            urgentCount,
+        ] = await Promise.all([
+            pendingAckQb.getCount(),
+            inProdQb.getCount(),
+            pendingAsnQb.getCount(),
+            urgentQb.getCount(),
+        ]);
 
         return {
             pendingAcknowledgment,
@@ -366,11 +455,12 @@ export class OrdersService {
     /**
      * 03. ดึงข้อมูล PO ฉบับเต็ม (Header, Items, Balance, Shipment Schedules)
      */
-    async findOne(idOrPoNo: number | string) {
+    async findOne(idOrPoNo: number | string, currentUser?: Users) {
         const order = await this.ordersRepo.findOrderByIdOrPoNo(idOrPoNo);
         if (!order) {
             throw new NotFoundException(`ไม่พบข้อมูลคำสั่งซื้อ '${idOrPoNo}'`);
         }
+        this.assertOrderVendorAccess(order, currentUser);
 
         const statusName = OrderStatusNameMap[order.ORD_STATUS] || 'ISSUED';
 
@@ -500,6 +590,7 @@ export class OrdersService {
         if (!order) {
             throw new NotFoundException(`ไม่พบข้อมูลคำสั่งซื้อ '${idOrPoNo}'`);
         }
+        this.assertOrderVendorAccess(order, currentUser);
 
         const now = new Date();
 
@@ -548,6 +639,7 @@ export class OrdersService {
         if (!order) {
             throw new NotFoundException(`ไม่พบข้อมูลคำสั่งซื้อ '${idOrPoNo}'`);
         }
+        this.assertOrderVendorAccess(order, currentUser);
 
         const now = new Date();
         order.ORD_STATUS = 3; // ACKNOWLEDGED
@@ -587,14 +679,158 @@ export class OrdersService {
     }
 
     /**
+     * 05B. Supplier กดยืนยันหลาย PO พร้อมกัน (Bulk Acknowledge)
+     */
+    async bulkAcknowledgeOrders(
+        dto: BulkAcknowledgeOrdersDto,
+        currentUser?: Users,
+        ipAddress = '127.0.0.1',
+        sessionId = '#SESS-DEFAULT',
+    ) {
+        const signerName =
+            dto.signerName?.trim() ||
+            currentUser?.USR_NAME ||
+            'Supplier User';
+        const signerPosition =
+            dto.signerPosition?.trim() || 'Authorized Representative';
+        const vendorId = this.resolveVendorScope(currentUser);
+
+        const uniqueOrderIds = [...new Set(dto.orderIds.map((id) => String(id).trim()))].filter(
+            Boolean,
+        );
+        if (uniqueOrderIds.length === 0) {
+            throw new BadRequestException(
+                'กรุณาระบุอย่างน้อย 1 คำสั่งซื้อ (orderIds)',
+            );
+        }
+
+        const results: Array<{
+            orderId: string;
+            ordId?: number;
+            poNo?: string;
+            status: 'ACKNOWLEDGED' | 'ALREADY_ACKNOWLEDGED' | 'FAILED';
+            acknowledgedAt?: string;
+            error?: string;
+        }> = [];
+
+        let acknowledgedCount = 0;
+        let alreadyAcknowledgedCount = 0;
+        let failedCount = 0;
+
+        for (const rawId of uniqueOrderIds) {
+            const lookupId = /^\d+$/.test(rawId) ? Number(rawId) : rawId;
+            const order = await this.ordersRepo.findOrderByIdOrPoNo(lookupId);
+
+            if (!order) {
+                failedCount++;
+                results.push({
+                    orderId: rawId,
+                    status: 'FAILED',
+                    error: `ไม่พบข้อมูลคำสั่งซื้อ '${rawId}'`,
+                });
+                continue;
+            }
+
+            if (vendorId !== null && Number(order.VENDOR) !== vendorId) {
+                failedCount++;
+                results.push({
+                    orderId: rawId,
+                    ordId: order.ORD_ID,
+                    poNo: order.ORD_PONO,
+                    status: 'FAILED',
+                    error: 'คุณไม่มีสิทธิ์เข้าถึงคำสั่งซื้อของบริษัทอื่น',
+                });
+                continue;
+            }
+
+            if (
+                order.ORD_STATUS === OrderStatus.CANCELLED ||
+                order.ORD_STATUS === OrderStatus.REJECTED ||
+                order.ORD_STATUS === OrderStatus.CLOSED
+            ) {
+                failedCount++;
+                results.push({
+                    orderId: rawId,
+                    ordId: order.ORD_ID,
+                    poNo: order.ORD_PONO,
+                    status: 'FAILED',
+                    error: `ไม่สามารถยืนยันคำสั่งซื้อในสถานะ ${OrderStatusNameMap[order.ORD_STATUS] || order.ORD_STATUS}`,
+                });
+                continue;
+            }
+
+            if (order.ORD_STATUS === OrderStatus.ACKNOWLEDGED && order.ACKNOWLEDGED_AT) {
+                alreadyAcknowledgedCount++;
+                results.push({
+                    orderId: rawId,
+                    ordId: order.ORD_ID,
+                    poNo: order.ORD_PONO,
+                    status: 'ALREADY_ACKNOWLEDGED',
+                    acknowledgedAt: new Date(order.ACKNOWLEDGED_AT).toISOString(),
+                });
+                continue;
+            }
+
+            const now = new Date();
+            order.ORD_STATUS = OrderStatus.ACKNOWLEDGED;
+            order.ACKNOWLEDGED_AT = now;
+            order.ACKNOWLEDGED_BY = currentUser?.USR_ID || null;
+            if (dto.vendorComment) {
+                order.ORD_VENDORCOMMENT = dto.vendorComment;
+            }
+            await this.ordersRepo.ordersRepo.save(order);
+
+            const hashInput = `${order.ORD_PONO}|${order.ORD_ID}|${signerName}|${signerPosition}|${now.toISOString()}`;
+            const digitalHash =
+                dto.digitalSignatureHash ||
+                crypto.createHash('sha256').update(hashInput).digest('hex');
+
+            await this.ordersRepo.saveAuditLog({
+                PO_ID: order.ORD_ID,
+                WORKFLOW_EVENT: 'PO Bulk Acknowledged / E-Signed',
+                ACTION_CODE: 'PO_BULK_ACKNOWLEDGE',
+                ACTOR_NAME: signerName,
+                ACTOR_ORG: signerPosition,
+                IP_ADDRESS: ipAddress,
+                SESSION_ID: sessionId,
+                DETAILS:
+                    dto.vendorComment ||
+                    `Bulk acknowledged order (${uniqueOrderIds.length} POs in batch)`,
+                STATUS: 'ACKNOWLEDGED',
+                HASH: digitalHash,
+            });
+
+            acknowledgedCount++;
+            results.push({
+                orderId: rawId,
+                ordId: order.ORD_ID,
+                poNo: order.ORD_PONO,
+                status: 'ACKNOWLEDGED',
+                acknowledgedAt: now.toISOString(),
+            });
+        }
+
+        return {
+            totalRequested: uniqueOrderIds.length,
+            acknowledgedCount,
+            alreadyAcknowledgedCount,
+            failedCount,
+            results,
+        };
+    }
+
+    /**
      * 06. ดึงรายการงวดส่งมอบย่อยทั้งหมดของ Line Item
      */
-    async getShipmentsByItem(itemId: number) {
+    async getShipmentsByItem(itemId: number, currentUser?: Users) {
         const item = await this.ordersRepo.findDetailById(itemId);
         if (!item) {
             throw new NotFoundException(
                 `ไม่พบรายการสินค้า Line Item ID #${itemId}`,
             );
+        }
+        if (item.order) {
+            this.assertOrderVendorAccess(item.order, currentUser);
         }
 
         const schedules = await this.ordersRepo.findSchedulesByItemId(itemId);
@@ -617,12 +853,16 @@ export class OrdersService {
     async createShipmentSchedule(
         itemId: number,
         dto: CreateShipmentScheduleDto,
+        currentUser?: Users,
     ) {
         const item = await this.ordersRepo.findDetailById(itemId);
         if (!item) {
             throw new NotFoundException(
                 `ไม่พบรายการสินค้า Line Item ID #${itemId}`,
             );
+        }
+        if (item.order) {
+            this.assertOrderVendorAccess(item.order, currentUser);
         }
 
         // 1. ตรวจสอบว่า estimatedArrivalDate >= promisedShipDate
@@ -680,10 +920,14 @@ export class OrdersService {
     async updateShipmentSchedule(
         scheduleId: number,
         dto: UpdateShipmentScheduleDto,
+        currentUser?: Users,
     ) {
         const schedule = await this.ordersRepo.findScheduleById(scheduleId);
         if (!schedule) {
             throw new NotFoundException(`ไม่พบงวดส่งมอบ ID #${scheduleId}`);
+        }
+        if (schedule.orderDetail?.order) {
+            this.assertOrderVendorAccess(schedule.orderDetail.order, currentUser);
         }
 
         if (schedule.ASN_NO || schedule.STATUS !== 'SCHEDULED') {
@@ -748,10 +992,13 @@ export class OrdersService {
     /**
      * 09. ลบงวดส่งมอบ
      */
-    async deleteShipmentSchedule(scheduleId: number) {
+    async deleteShipmentSchedule(scheduleId: number, currentUser?: Users) {
         const schedule = await this.ordersRepo.findScheduleById(scheduleId);
         if (!schedule) {
             throw new NotFoundException(`ไม่พบงวดส่งมอบ ID #${scheduleId}`);
+        }
+        if (schedule.orderDetail?.order) {
+            this.assertOrderVendorAccess(schedule.orderDetail.order, currentUser);
         }
 
         if (schedule.ASN_NO || schedule.STATUS !== 'SCHEDULED') {
@@ -762,6 +1009,74 @@ export class OrdersService {
 
         await this.ordersRepo.deleteSchedule(scheduleId);
         return { success: true, message: 'ลบงวดส่งมอบเรียบร้อยแล้ว' };
+    }
+
+    /**
+     * 10A. ดึงรายการใบ ASN ทั้งหมด (Pagination + Filter + Vendor Scoping)
+     */
+    async listAsns(query: QueryAsnDto, currentUser?: Users) {
+        const page = query.page && query.page > 0 ? Number(query.page) : 1;
+        const limit = query.limit && query.limit > 0 ? Number(query.limit) : 20;
+        const vendorId = this.resolveVendorScope(currentUser);
+
+        const { asns, ordersById, total } =
+            await this.ordersRepo.findAsnsPaginated({
+                search: query.search,
+                poId: query.poId,
+                poNo: query.poNo,
+                status: query.status,
+                startDate: query.startDate,
+                endDate: query.endDate,
+                vendorId,
+                page,
+                limit,
+            });
+
+        const data = asns.map((asn) => {
+            const ord = ordersById.get(asn.PO_ID);
+            return {
+                id: asn.ASN_ID,
+                asnNo: asn.ASN_NO,
+                poId: asn.PO_ID,
+                poNo: ord?.ORD_PONO || null,
+                vendorCode: ord?.VENDORCODE || null,
+                plantCode: ord?.ORD_SHIPTO || null,
+                barcodeToken: asn.BARCODE_TOKEN,
+                carrierName: asn.CARRIER_NAME,
+                truckPlateNo: asn.TRUCK_PLATE_NO,
+                driverName: asn.DRIVER_NAME,
+                driverPhone: asn.DRIVER_PHONE,
+                dispatchTime: asn.DISPATCH_TIME,
+                estimatedArrivalTime: asn.ESTIMATED_ARRIVAL_TIME,
+                actualArrivalTime: asn.ACTUAL_ARRIVAL_TIME,
+                receivingDock: asn.RECEIVING_DOCK,
+                status: asn.STATUS,
+                receiveTime: asn.RECEIVE_TIME,
+                createdAt: asn.CREATED_AT,
+                itemCount: asn.items?.length || 0,
+                items: (asn.items || []).map((i) => ({
+                    id: i.ID,
+                    poItemId: i.PO_ITEM_ID,
+                    shipmentScheduleId: i.SHIPMENT_SCHEDULE_ID,
+                    dispatchQty: Number(i.DISPATCH_QTY || 0),
+                    receivedQty: Number(i.RECEIVED_QTY || 0),
+                    rejectedQty: Number(i.REJECTED_QTY || 0),
+                    lotBatchNo: i.LOT_BATCH_NO,
+                    packageCrateNo: i.PACKAGE_CRATE_NO,
+                    qaStatus: i.QA_STATUS,
+                })),
+            };
+        });
+
+        return {
+            data,
+            pagination: {
+                page,
+                limit,
+                total,
+                totalPages: Math.ceil(total / limit) || 1,
+            },
+        };
     }
 
     /**
@@ -779,6 +1094,7 @@ export class OrdersService {
                 `ไม่พบข้อมูลคำสั่งซื้อ ID #${dto.poId}`,
             );
         }
+        this.assertOrderVendorAccess(order, currentUser);
 
         const now = new Date();
         const year = now.getFullYear();
@@ -878,10 +1194,20 @@ export class OrdersService {
     /**
      * 11. ดูรายละเอียดใบ ASN
      */
-    async getAsn(asnNo: string) {
+    async getAsn(asnNo: string, currentUser?: Users) {
         const asn = await this.ordersRepo.findAsnByNo(asnNo);
         if (!asn) {
             throw new NotFoundException(`ไม่พบข้อมูลใบ ASN เลขที่ '${asnNo}'`);
+        }
+
+        const vendorId = this.resolveVendorScope(currentUser);
+        if (vendorId !== null) {
+            const order = await this.ordersRepo.findOrderByIdOrPoNo(asn.PO_ID);
+            if (!order || Number(order.VENDOR) !== vendorId) {
+                throw new ForbiddenException(
+                    'คุณไม่มีสิทธิ์เข้าถึงใบ ASN ของบริษัทอื่น',
+                );
+            }
         }
 
         return {
@@ -916,11 +1242,43 @@ export class OrdersService {
     /**
      * 12. ดาวน์โหลดเอกสารใบส่งของพร้อมบาร์โค้ดสแกน (PDF)
      */
-    async getAsnDeliverySlip(asnNo: string): Promise<Buffer> {
+    async getAsnDeliverySlip(
+        asnNo: string,
+        currentUser?: Users,
+        ipAddress = '127.0.0.1',
+        sessionId = '#SESS-DEFAULT',
+    ): Promise<Buffer> {
         const asn = await this.ordersRepo.findAsnByNo(asnNo);
         if (!asn) {
             throw new NotFoundException(`ไม่พบข้อมูลใบ ASN เลขที่ '${asnNo}'`);
         }
+
+        const vendorId = this.resolveVendorScope(currentUser);
+        if (vendorId !== null) {
+            const order = await this.ordersRepo.findOrderByIdOrPoNo(asn.PO_ID);
+            if (!order || Number(order.VENDOR) !== vendorId) {
+                throw new ForbiddenException(
+                    'คุณไม่มีสิทธิ์ดาวน์โหลดใบส่งของของบริษัทอื่น',
+                );
+            }
+        }
+
+        await this.ordersRepo.saveAuditLog({
+            PO_ID: asn.PO_ID,
+            WORKFLOW_EVENT: 'ASN Delivery Slip PDF Downloaded',
+            ACTION_CODE: 'ASN_DELIVERY_SLIP_DOWNLOADED',
+            ACTOR_NAME: currentUser?.USR_NAME || 'System User',
+            ACTOR_ORG: vendorId ? `VENDOR:${vendorId}` : 'AMEC',
+            IP_ADDRESS: ipAddress,
+            SESSION_ID: sessionId,
+            DETAILS: JSON.stringify({
+                asnNo: asn.ASN_NO,
+                userId: currentUser?.USR_ID ?? null,
+                vendorId,
+                timestamp: new Date().toISOString(),
+            }),
+            STATUS: asn.STATUS,
+        });
 
         return generateDeliverySlipPdf(asn);
     }
@@ -935,9 +1293,28 @@ export class OrdersService {
         ipAddress = '127.0.0.1',
         sessionId = '#SESS-DEFAULT',
     ) {
+        if (currentUser && isVendorUser(currentUser)) {
+            throw new ForbiddenException(
+                'เฉพาะเจ้าหน้าที่ AMEC เท่านั้นที่สามารถบันทึกการรับสินค้าที่ Dock ได้',
+            );
+        }
+
         const asn = await this.ordersRepo.findAsnByNo(asnNo);
         if (!asn) {
             throw new NotFoundException(`ไม่พบข้อมูลใบ ASN เลขที่ '${asnNo}'`);
+        }
+
+        const asnItemMap = new Map(
+            (asn.items || []).map((item) => [Number(item.PO_ITEM_ID), item]),
+        );
+
+        // ตรวจสอบก่อนว่าทุก poItemId ที่ส่งมาเป็นรายการของ ASN นี้จริง ป้องกันการแก้ยอดรับของ PO/ASN อื่น
+        for (const receivedItem of dto.items) {
+            if (!asnItemMap.has(Number(receivedItem.poItemId))) {
+                throw new BadRequestException(
+                    `รายการสินค้า PO Item ID #${receivedItem.poItemId} ไม่ได้อยู่ในใบ ASN '${asnNo}'`,
+                );
+            }
         }
 
         const now = new Date();
@@ -947,28 +1324,30 @@ export class OrdersService {
         await this.ordersRepo.asnRepo.save(asn);
 
         for (const receivedItem of dto.items) {
-            const asnItem = (asn.items || []).find(
-                (i) => i.PO_ITEM_ID === receivedItem.poItemId,
-            );
-            if (asnItem) {
-                asnItem.RECEIVED_QTY = receivedItem.receivedQty;
-                asnItem.REJECTED_QTY = receivedItem.rejectedQty || 0;
-                asnItem.QA_STATUS = receivedItem.qaStatus || 'PASSED';
-                await this.ordersRepo.asnItemRepo.save(asnItem);
-            }
+            const asnItem = asnItemMap.get(Number(receivedItem.poItemId))!;
+            asnItem.RECEIVED_QTY = receivedItem.receivedQty;
+            asnItem.REJECTED_QTY = receivedItem.rejectedQty || 0;
+            asnItem.QA_STATUS = receivedItem.qaStatus || 'PASSED';
+            await this.ordersRepo.asnItemRepo.save(asnItem);
 
             const lineItem = await this.ordersRepo.findDetailById(
                 receivedItem.poItemId,
             );
-            if (lineItem) {
-                lineItem.ORDD_RECEIVED_QTY = Number(
-                    (
-                        Number(lineItem.ORDD_RECEIVED_QTY || 0) +
-                        Number(receivedItem.receivedQty)
-                    ).toFixed(4),
+            if (
+                !lineItem ||
+                Number(lineItem.ORDERS_ID) !== Number(asn.PO_ID)
+            ) {
+                throw new BadRequestException(
+                    `รายการสินค้า PO Item ID #${receivedItem.poItemId} ไม่ตรงกับใบสั่งซื้อของ ASN '${asnNo}'`,
                 );
-                await this.ordersRepo.ordersDetailRepo.save(lineItem);
             }
+            lineItem.ORDD_RECEIVED_QTY = Number(
+                (
+                    Number(lineItem.ORDD_RECEIVED_QTY || 0) +
+                    Number(receivedItem.receivedQty)
+                ).toFixed(4),
+            );
+            await this.ordersRepo.ordersDetailRepo.save(lineItem);
         }
 
         // บันทึก Audit Log (Insert-Only)
@@ -994,11 +1373,12 @@ export class OrdersService {
     /**
      * 14. ดึงประวัติกิจกรรมการทำรายการทั้งหมด (Audit Logs)
      */
-    async getAuditLogs(idOrPoNo: number | string) {
+    async getAuditLogs(idOrPoNo: number | string, currentUser?: Users) {
         const order = await this.ordersRepo.findOrderByIdOrPoNo(idOrPoNo);
         if (!order) {
             throw new NotFoundException(`ไม่พบข้อมูลคำสั่งซื้อ '${idOrPoNo}'`);
         }
+        this.assertOrderVendorAccess(order, currentUser);
 
         const logs = await this.ordersRepo.findAuditLogsByPoId(order.ORD_ID);
         return {
@@ -1022,37 +1402,307 @@ export class OrdersService {
     /**
      * 15. ส่งออกประวัติ Audit Trail เป็นไฟล์ CSV
      */
-    async exportAuditLogsCsv(idOrPoNo: number | string): Promise<string> {
+    async exportAuditLogsCsv(
+        idOrPoNo: number | string,
+        currentUser?: Users,
+        ipAddress = '127.0.0.1',
+        sessionId = '#SESS-DEFAULT',
+    ): Promise<string> {
         const order = await this.ordersRepo.findOrderByIdOrPoNo(idOrPoNo);
         if (!order) {
             throw new NotFoundException(`ไม่พบข้อมูลคำสั่งซื้อ '${idOrPoNo}'`);
         }
+        this.assertOrderVendorAccess(order, currentUser);
 
         const logs = await this.ordersRepo.findAuditLogsByPoId(order.ORD_ID);
+
+        await this.ordersRepo.saveAuditLog({
+            PO_ID: order.ORD_ID,
+            WORKFLOW_EVENT: 'PO Audit Logs Exported (CSV)',
+            ACTION_CODE: 'PO_AUDIT_EXPORTED',
+            ACTOR_NAME: currentUser?.USR_NAME || 'System User',
+            ACTOR_ORG: order.VENDORCODE || 'AMEC',
+            IP_ADDRESS: ipAddress,
+            SESSION_ID: sessionId,
+            DETAILS: JSON.stringify({
+                poNo: order.ORD_PONO,
+                userId: currentUser?.USR_ID ?? null,
+                vendorId: this.resolveVendorScope(currentUser) ?? order.VENDOR,
+                timestamp: new Date().toISOString(),
+            }),
+            STATUS:
+                OrderStatusNameMap[order.ORD_STATUS] ||
+                String(order.ORD_STATUS),
+        });
+
         return generateAuditLogsCsv(logs);
     }
 
     /**
-     * 16. ดาวน์โหลดใบสั่งซื้อฉบับทางการเป็นไฟล์ PDF
+     * 16. ดาวน์โหลดใบสั่งซื้อฉบับทางการเป็นไฟล์ PDF (พร้อม Audit Log)
      */
-    async exportPoPdf(idOrPoNo: number | string): Promise<Buffer> {
+    async exportPoPdf(
+        idOrPoNo: number | string,
+        currentUser?: Users,
+        ipAddress = '127.0.0.1',
+        sessionId = '#SESS-DEFAULT',
+    ): Promise<{ buffer: Buffer; fileName: string }> {
         const order = await this.ordersRepo.findOrderByIdOrPoNo(idOrPoNo);
         if (!order) {
             throw new NotFoundException(`ไม่พบข้อมูลคำสั่งซื้อ '${idOrPoNo}'`);
         }
+        this.assertOrderVendorAccess(order, currentUser);
 
-        return generatePurchaseOrderPdf(order);
+        const safePoNo = this.sanitizeFilePart(order.ORD_PONO || String(order.ORD_ID));
+        const fileName = `PO_${safePoNo}.pdf`;
+
+        await this.ordersRepo.saveAuditLog({
+            PO_ID: order.ORD_ID,
+            WORKFLOW_EVENT: 'Official PO PDF Downloaded',
+            ACTION_CODE: 'PO_PDF_DOWNLOADED',
+            ACTOR_NAME: currentUser?.USR_NAME || 'System User',
+            ACTOR_ORG: order.VENDORCODE || 'AMEC',
+            IP_ADDRESS: ipAddress,
+            SESSION_ID: sessionId,
+            DETAILS: JSON.stringify({
+                poNo: order.ORD_PONO,
+                fileName,
+                userId: currentUser?.USR_ID ?? null,
+                vendorId: this.resolveVendorScope(currentUser) ?? order.VENDOR,
+                timestamp: new Date().toISOString(),
+            }),
+            STATUS:
+                OrderStatusNameMap[order.ORD_STATUS] ||
+                String(order.ORD_STATUS),
+        });
+
+        return {
+            buffer: generatePurchaseOrderPdf(order),
+            fileName,
+        };
     }
 
     /**
      * 17. ส่งออกข้อมูลโครงสร้าง EDI (XML / JSON EDIFACT 850)
      */
-    async exportPoEdi(idOrPoNo: number | string) {
+    async exportPoEdi(
+        idOrPoNo: number | string,
+        currentUser?: Users,
+        ipAddress = '127.0.0.1',
+        sessionId = '#SESS-DEFAULT',
+    ) {
         const order = await this.ordersRepo.findOrderByIdOrPoNo(idOrPoNo);
         if (!order) {
             throw new NotFoundException(`ไม่พบข้อมูลคำสั่งซื้อ '${idOrPoNo}'`);
         }
+        this.assertOrderVendorAccess(order, currentUser);
+
+        await this.ordersRepo.saveAuditLog({
+            PO_ID: order.ORD_ID,
+            WORKFLOW_EVENT: 'PO EDI 850 Exported',
+            ACTION_CODE: 'PO_EDI_EXPORTED',
+            ACTOR_NAME: currentUser?.USR_NAME || 'System User',
+            ACTOR_ORG: order.VENDORCODE || 'AMEC',
+            IP_ADDRESS: ipAddress,
+            SESSION_ID: sessionId,
+            DETAILS: JSON.stringify({
+                poNo: order.ORD_PONO,
+                userId: currentUser?.USR_ID ?? null,
+                vendorId: this.resolveVendorScope(currentUser) ?? order.VENDOR,
+                timestamp: new Date().toISOString(),
+            }),
+            STATUS:
+                OrderStatusNameMap[order.ORD_STATUS] ||
+                String(order.ORD_STATUS),
+        });
 
         return generateEdi850(order);
+    }
+
+    /**
+     * 18. ดึงรายการไฟล์แนบของ PO และลิงก์ดาวน์โหลด PO_[No]_Bundle.zip
+     */
+    async getAttachments(idOrPoNo: number | string, currentUser?: Users) {
+        const order = await this.ordersRepo.findOrderByIdOrPoNo(idOrPoNo);
+        if (!order) {
+            throw new NotFoundException(`ไม่พบข้อมูลคำสั่งซื้อ '${idOrPoNo}'`);
+        }
+        this.assertOrderVendorAccess(order, currentUser);
+
+        const asns = await this.ordersRepo.findAsnsByPoId(order.ORD_ID);
+        const safePoNo = this.sanitizeFilePart(order.ORD_PONO || String(order.ORD_ID));
+        const issueIso = order.ORD_PODATE
+            ? new Date(order.ORD_PODATE).toISOString()
+            : null;
+
+        const attachments: Array<{
+            id: string;
+            category: 'PO_DOCUMENT' | 'EDI' | 'ASN_DELIVERY_SLIP' | 'DRAWING_REF';
+            fileName: string;
+            mimeType: string;
+            downloadUrl: string | null;
+            referenceNo: string;
+            createdAt: string | null;
+        }> = [
+            {
+                id: `po-pdf-${order.ORD_ID}`,
+                category: 'PO_DOCUMENT',
+                fileName: `PO_${safePoNo}.pdf`,
+                mimeType: 'application/pdf',
+                downloadUrl: `/api/v1/orders/${order.ORD_ID}/export/pdf`,
+                referenceNo: order.ORD_PONO,
+                createdAt: issueIso,
+            },
+            {
+                id: `po-edi-${order.ORD_ID}`,
+                category: 'EDI',
+                fileName: `PO_${safePoNo}_EDI850.edi`,
+                mimeType: 'application/edifact',
+                downloadUrl: `/api/v1/orders/${order.ORD_ID}/export/edi`,
+                referenceNo: order.ORD_PONO,
+                createdAt: issueIso,
+            },
+        ];
+
+        for (const asn of asns) {
+            attachments.push({
+                id: `asn-slip-${asn.ASN_ID}`,
+                category: 'ASN_DELIVERY_SLIP',
+                fileName: `DeliverySlip_${this.sanitizeFilePart(asn.ASN_NO)}.pdf`,
+                mimeType: 'application/pdf',
+                downloadUrl: `/api/v1/orders/asns/${encodeURIComponent(asn.ASN_NO)}/delivery-slip`,
+                referenceNo: asn.ASN_NO,
+                createdAt: asn.CREATED_AT
+                    ? new Date(asn.CREATED_AT).toISOString()
+                    : null,
+            });
+        }
+
+        const drawingSet = new Set<string>();
+        for (const detail of order.details || []) {
+            const dwg = detail.ORDD_DRAWING?.trim();
+            if (dwg && !drawingSet.has(dwg)) {
+                drawingSet.add(dwg);
+                attachments.push({
+                    id: `drawing-ref-${detail.ORDD_ID}`,
+                    category: 'DRAWING_REF',
+                    fileName: `${this.sanitizeFilePart(dwg)}.pdf`,
+                    mimeType: 'application/pdf',
+                    downloadUrl: null,
+                    referenceNo: dwg,
+                    createdAt: issueIso,
+                });
+            }
+        }
+
+        return {
+            poId: order.ORD_ID,
+            poNo: order.ORD_PONO,
+            bundle: {
+                fileName: `PO_${safePoNo}_Bundle.zip`,
+                mimeType: 'application/zip',
+                downloadUrl: `/api/v1/orders/${order.ORD_ID}/attachments/bundle`,
+            },
+            attachments,
+        };
+    }
+
+    /**
+     * 19. ดาวน์โหลดแพ็กเกจไฟล์แนบ PO_[No]_Bundle.zip (พร้อมบันทึก Audit Log)
+     */
+    async downloadAttachmentsBundle(
+        idOrPoNo: number | string,
+        currentUser?: Users,
+        ipAddress = '127.0.0.1',
+        sessionId = '#SESS-DEFAULT',
+    ): Promise<{ buffer: Buffer; fileName: string }> {
+        const order = await this.ordersRepo.findOrderByIdOrPoNo(idOrPoNo);
+        if (!order) {
+            throw new NotFoundException(`ไม่พบข้อมูลคำสั่งซื้อ '${idOrPoNo}'`);
+        }
+        this.assertOrderVendorAccess(order, currentUser);
+
+        const asns = await this.ordersRepo.findAsnsByPoId(order.ORD_ID);
+        const safePoNo = this.sanitizeFilePart(order.ORD_PONO || String(order.ORD_ID));
+        const bundleFileName = `PO_${safePoNo}_Bundle.zip`;
+        const nowIso = new Date().toISOString();
+
+        const poPdf = generatePurchaseOrderPdf(order);
+        const edi = generateEdi850(order);
+
+        const entries: Array<{ name: string; content: Buffer | string }> = [
+            { name: `PO_${safePoNo}.pdf`, content: poPdf },
+            { name: `PO_${safePoNo}_EDI850.edi`, content: edi.rawEdi },
+        ];
+
+        for (const asn of asns) {
+            entries.push({
+                name: `DeliverySlip_${this.sanitizeFilePart(asn.ASN_NO)}.pdf`,
+                content: generateDeliverySlipPdf(asn),
+            });
+        }
+
+        const manifest = {
+            bundleFileName,
+            generatedAt: nowIso,
+            downloadedBy: {
+                userId: currentUser?.USR_ID ?? null,
+                userName: currentUser?.USR_NAME ?? null,
+                vendorId: this.resolveVendorScope(currentUser) ?? order.VENDOR,
+            },
+            order: {
+                ordId: order.ORD_ID,
+                poNo: order.ORD_PONO,
+                revision: order.ORD_REVISION,
+                docRev: order.ORD_DOCREV,
+                vendorCode: order.VENDORCODE,
+                currency: order.ORD_CURRENCY,
+                totalAmount: Number(order.ORD_AMOUNT || 0),
+                status:
+                    OrderStatusNameMap[order.ORD_STATUS] ||
+                    String(order.ORD_STATUS),
+            },
+            drawings: [
+                ...new Set(
+                    (order.details || [])
+                        .map((d) => d.ORDD_DRAWING?.trim())
+                        .filter((v): v is string => Boolean(v)),
+                ),
+            ],
+            files: entries.map((e) => e.name),
+        };
+
+        entries.push({
+            name: 'manifest.json',
+            content: JSON.stringify(manifest, null, 2),
+        });
+
+        const zipBuffer = generateZipArchive(entries);
+
+        await this.ordersRepo.saveAuditLog({
+            PO_ID: order.ORD_ID,
+            WORKFLOW_EVENT: 'PO Attachments Bundle Downloaded',
+            ACTION_CODE: 'PO_BUNDLE_DOWNLOADED',
+            ACTOR_NAME: currentUser?.USR_NAME || 'System User',
+            ACTOR_ORG: order.VENDORCODE || 'AMEC',
+            IP_ADDRESS: ipAddress,
+            SESSION_ID: sessionId,
+            DETAILS: JSON.stringify({
+                poNo: order.ORD_PONO,
+                fileName: bundleFileName,
+                fileCount: entries.length,
+                userId: currentUser?.USR_ID ?? null,
+                vendorId: this.resolveVendorScope(currentUser) ?? order.VENDOR,
+                timestamp: nowIso,
+            }),
+            STATUS:
+                OrderStatusNameMap[order.ORD_STATUS] ||
+                String(order.ORD_STATUS),
+        });
+
+        return {
+            buffer: zipBuffer,
+            fileName: bundleFileName,
+        };
     }
 }

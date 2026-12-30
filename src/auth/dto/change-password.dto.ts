@@ -7,6 +7,6 @@ export class ChangePasswordDto {
 
     @IsString()
     @IsNotEmpty({ message: 'กรุณาระบุรหัสผ่านใหม่ (newPassword)' })
-    @MinLength(6, { message: 'รหัสผ่านใหม่ต้องมีความยาวอย่างน้อย 6 ตัวอักษร' })
+    @MinLength(10, { message: 'รหัสผ่านใหม่ต้องมีความยาวอย่างน้อย 10 ตัวอักษร' })
     newPassword: string;
 }

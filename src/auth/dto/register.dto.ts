@@ -16,7 +16,7 @@ export class RegisterDto {
 
     @IsString()
     @IsNotEmpty({ message: 'กรุณาระบุรหัสผ่าน (password)' })
-    @MinLength(6, { message: 'รหัสผ่านต้องมีความยาวอย่างน้อย 6 ตัวอักษร' })
+    @MinLength(10, { message: 'รหัสผ่านต้องมีความยาวอย่างน้อย 10 ตัวอักษร' })
     password: string;
 
     @IsString()

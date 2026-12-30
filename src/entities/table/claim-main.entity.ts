@@ -11,9 +11,11 @@ import { ClaimAttachedFile } from './claim-attached-file.entity.js';
 
 export const CLAIM_DOC_STATUS = {
     DRAFT: 1,
+    PENDING_APPROVAL: 2,
     ISSUED_TO_VENDOR: 10,
     VENDOR_ACCEPTED: 12,
     VENDOR_REJECTED: 13,
+    REJECTED: 15,
     CANCELLED: 17,
     CLOSED_REPLACEMENT: 20,
     CLOSED_DEBIT_NOTE: 21,

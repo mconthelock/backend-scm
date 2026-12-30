@@ -8,6 +8,7 @@ import { OrdersInternalController } from '../../../src/orders/orders-internal.co
 import { OrdersService } from '../../../src/orders/orders.service.js';
 import { PoApprovalService } from '../../../src/orders/po-approval.service.js';
 import { PoApprovalRuleService } from '../../../src/orders/po-approval-rule.service.js';
+import { OrdersCsvImportService } from '../../../src/orders/orders-csv-import.service.js';
 import { OrderStatus } from '../../../src/orders/dto/order-status.enum.js';
 import { InternalApiKeyGuard } from '../../../src/common/guards/internal-api-key.guard.js';
 
@@ -637,6 +638,7 @@ describe('OrdersInternalController — Fulfillment Endpoints (HTTP + API Key Gua
                     provide: PoFulfillmentService,
                     useValue: mockPoFulfillmentService,
                 },
+                { provide: OrdersCsvImportService, useValue: {} },
             ],
         }).compile();
 

@@ -12,13 +12,18 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
         configService: ConfigService,
         private readonly authService: AuthService,
     ) {
+        const secret = (
+            configService.get<string>('JWT_SECRET') || process.env.JWT_SECRET
+        )?.trim();
+        if (!secret) {
+            throw new Error(
+                'JWT_SECRET environment variable is required and must not be empty',
+            );
+        }
         super({
             jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
             ignoreExpiration: false,
-            secretOrKey:
-                configService.get<string>('JWT_SECRET') ||
-                process.env.JWT_SECRET ||
-                'amec-scm-jwt-secret-key',
+            secretOrKey: secret,
             passReqToCallback: true,
         });
     }
@@ -41,6 +46,10 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
             throw new UnauthorizedException(
                 'ไม่พบข้อมูลผู้ใช้งาน หรือบัญชีถูกระงับการใช้งาน',
             );
+        }
+
+        if (payload.sid) {
+            (req as Request & { sessionId?: string }).sessionId = payload.sid;
         }
 
         return user;

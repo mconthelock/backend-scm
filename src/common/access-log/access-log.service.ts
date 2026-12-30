@@ -59,7 +59,8 @@ export class AccessLogService {
                 params.sessionId !== undefined
                     ? params.sessionId
                     : req
-                      ? (req.headers['x-session-id'] as string)
+                      ? ((req as Request & { sessionId?: string }).sessionId ??
+                        null)
                       : null;
             const requestId =
                 params.requestId !== undefined
@@ -118,11 +119,6 @@ export class AccessLogService {
     }
 
     private extractClientIp(req: Request): string {
-        const forwarded = req.headers['x-forwarded-for'];
-        if (forwarded) {
-            const ips = (Array.isArray(forwarded) ? forwarded[0] : forwarded).split(',');
-            return ips[0].trim();
-        }
         return req.ip || req.socket?.remoteAddress || '127.0.0.1';
     }
 }

@@ -39,8 +39,60 @@ export class ClaimsInternalController {
         return successResponse(data);
     }
 
+    @Get('open-count')
+    async getOpenCount() {
+        const data = await this.claimsService.countOpenClaims();
+        return successResponse(data);
+    }
+
+    @Get('by-form/:wfFormKey')
+    async getByWfFormKey(@Param('wfFormKey') wfFormKey: string) {
+        const data = await this.claimsService.getClaimByWfFormKey(wfFormKey);
+        return successResponse(data);
+    }
+
+    @Get('by-scl/:sclNo')
+    async getBySclNo(@Param('sclNo') sclNo: string) {
+        const data = await this.claimsService.getClaimBySclNo(sclNo);
+        return successResponse(data);
+    }
+
+    @Post('search')
+    @HttpCode(HttpStatus.OK)
+    async search(@Body() body: any) {
+        const result = await this.claimsService.searchInternalClaims(body || {});
+        return {
+            status: true,
+            data: result.data,
+            pagination: result.pagination,
+        };
+    }
+
+    @Post('by-orders')
+    @HttpCode(HttpStatus.OK)
+    async getByOrderIds(
+        @Body() body: { ordIds?: number[]; openOnly?: boolean },
+    ) {
+        const data = await this.claimsService.getClaimsByOrderIds(
+            Array.isArray(body?.ordIds) ? body.ordIds.map(Number) : [],
+            Boolean(body?.openOnly),
+        );
+        return successResponse(data);
+    }
+
+    @Post('draft')
+    @HttpCode(HttpStatus.OK)
+    @UseTransaction('dbConnection')
+    @UseForceTransaction()
+    async saveDraft(
+        @Body() dto: PublishClaimDto & { documentStatus?: number },
+    ) {
+        const data = await this.claimsService.saveDraftClaim(dto);
+        return successResponse(data, 'Claim draft saved in SCM');
+    }
+
     /**
-     * 2A.2: Publish approved QC-SCL claim to SCM (CLAIM_MAIN + CLAIM_ITEM + CLAIM_ATTACHED_FILE)
+     * 2A.2: Publish approved QA-SCL claim to SCM (CLAIM_MAIN + CLAIM_ITEM + CLAIM_ATTACHED_FILE)
      */
     @Post()
     @HttpCode(HttpStatus.CREATED)
@@ -62,6 +114,48 @@ export class ClaimsInternalController {
     async getClaimDetail(@Param('mainCsId', ParseIntPipe) mainCsId: number) {
         const data = await this.claimsService.getClaimDetail(mainCsId);
         return successResponse(data);
+    }
+
+    @Post(':mainCsId/pricing')
+    @HttpCode(HttpStatus.OK)
+    @UseTransaction('dbConnection')
+    @UseForceTransaction()
+    async updatePricing(
+        @Param('mainCsId', ParseIntPipe) mainCsId: number,
+        @Body()
+        body: {
+            items: Array<{
+                itemId: number;
+                unitPrice: number;
+                currency?: string;
+            }>;
+        },
+    ) {
+        const data = await this.claimsService.updateItemPricing(
+            mainCsId,
+            body?.items || [],
+        );
+        return successResponse(data, 'Claim pricing updated');
+    }
+
+    @Post(':mainCsId/status')
+    @HttpCode(HttpStatus.OK)
+    @UseTransaction('dbConnection')
+    @UseForceTransaction()
+    async updateStatus(
+        @Param('mainCsId', ParseIntPipe) mainCsId: number,
+        @Body()
+        body: {
+            action: 'RETURNED' | 'REJECTED' | 'CANCELLED';
+            remark?: string;
+        },
+    ) {
+        const data = await this.claimsService.updateClaimStatus(
+            mainCsId,
+            body.action,
+            body.remark,
+        );
+        return successResponse(data, 'Claim status updated');
     }
 
     /**

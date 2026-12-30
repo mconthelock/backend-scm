@@ -30,12 +30,16 @@ import { AccessLogModule } from '../common/access-log/access-log.module.js';
             imports: [ConfigModule],
             inject: [ConfigService],
             useFactory: (configService: ConfigService) => {
+                const secret = configService.get<string>('JWT_SECRET')?.trim();
+                if (!secret) {
+                    throw new Error(
+                        'JWT_SECRET environment variable is required and must not be empty',
+                    );
+                }
                 const expiresIn = (configService.get<string>('JWT_EXPIRES_IN') ||
                     '1d') as StringValue;
                 return {
-                    secret:
-                        configService.get<string>('JWT_SECRET') ||
-                        'amec-scm-jwt-secret-key',
+                    secret,
                     signOptions: {
                         expiresIn,
                     },
